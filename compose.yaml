@@ -16,6 +16,17 @@ services:
       timeout: 3s
       retries: 20
 
+  mailpit:
+    image: axllent/mailpit:v1.27.0
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:${MAILPIT_PORT:-8095}:8025"
+    healthcheck:
+      test: ["CMD", "/mailpit", "readyz"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+
   api:
     build: .
     image: notifica-api:dev
@@ -23,12 +34,17 @@ services:
     depends_on:
       db:
         condition: service_healthy
+      mailpit:
+        condition: service_healthy
     environment:
       PORT: "8090"
       DATABASE_URL: postgres://notifica:notifica@db:5432/notifica?sslmode=disable
       APP_ENV: ${APP_ENV:-local}
       DEV_SEED: ${DEV_SEED:-true}
       AUTO_MIGRATE: "true"
+      SMTP_HOST: mailpit
+      SMTP_PORT: "1025"
+      MAIL_FROM: "notifica-api <nao-responda@notifica.test>"
     ports:
       - "127.0.0.1:${APP_PORT:-8090}:8090"
     healthcheck:

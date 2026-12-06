@@ -13,6 +13,9 @@ import (
 
 	"github.com/Matheus-Henrique-Santos/notifica-api/internal/apikey"
 	"github.com/Matheus-Henrique-Santos/notifica-api/internal/clients"
+	"github.com/Matheus-Henrique-Santos/notifica-api/internal/mailer"
+	"github.com/Matheus-Henrique-Santos/notifica-api/internal/messages"
+	"github.com/Matheus-Henrique-Santos/notifica-api/internal/templates"
 )
 
 // ClientStore encontra o cliente ativo dono do hash de uma chave.
@@ -20,25 +23,52 @@ type ClientStore interface {
 	ClientByKeyHash(ctx context.Context, hash []byte) (clients.Client, error)
 }
 
+// Store é a persistência usada pela API. Toda consulta é filtrada pelo cliente
+// autenticado: recurso de outro cliente se comporta como inexistente (404).
+type Store interface {
+	ClientStore
+	SaveTemplate(ctx context.Context, clientID string, t templates.Template) (saved templates.Template, created bool, err error)
+	LatestTemplate(ctx context.Context, clientID, name string) (templates.Template, error)
+	CreateMessage(ctx context.Context, m messages.Message) (messages.Message, error)
+	FinishMessage(ctx context.Context, clientID, id, status, errText string) (messages.Message, error)
+	MessageByID(ctx context.Context, clientID, id string) (messages.Message, error)
+}
+
 // Pinger confere se o banco responde (usado no /health).
 type Pinger interface {
 	Ping(ctx context.Context) error
 }
 
+// Deps são as dependências do handler.
+type Deps struct {
+	Store Store
+	DB    Pinger
+	Mail  mailer.Sender
+	From  string
+	Log   *slog.Logger
+}
+
 type server struct {
 	clients ClientStore
+	store   Store
 	db      Pinger
+	mail    mailer.Sender
+	from    string
 	log     *slog.Logger
 }
 
 type ctxKey struct{}
 
 // New monta o handler com as rotas públicas e as autenticadas em /v1/.
-func New(store ClientStore, db Pinger, log *slog.Logger) http.Handler {
-	s := &server{clients: store, db: db, log: log}
+func New(d Deps) http.Handler {
+	s := &server{clients: d.Store, store: d.Store, db: d.DB, mail: d.Mail, from: d.From, log: d.Log}
 
 	v1 := http.NewServeMux()
 	v1.HandleFunc("GET /v1/me", s.me)
+	v1.Handle("PUT /v1/templates/{name}", RequireScope(clients.ScopeMessagesWrite, http.HandlerFunc(s.putTemplate)))
+	v1.Handle("GET /v1/templates/{name}", RequireScope(clients.ScopeMessagesRead, http.HandlerFunc(s.getTemplate)))
+	v1.Handle("POST /v1/messages", RequireScope(clients.ScopeMessagesWrite, http.HandlerFunc(s.postMessage)))
+	v1.Handle("GET /v1/messages/{id}", RequireScope(clients.ScopeMessagesRead, http.HandlerFunc(s.getMessage)))
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /health", s.health)

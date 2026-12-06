@@ -43,9 +43,10 @@ function Read-DevEnv {
         Copy-Item .env.example .env
         Write-Host 'Criado .env a partir do .env.example'
     }
-    $valores = @{ APP_PORT = '8090' }
+    $valores = @{ APP_PORT = '8090'; MAILPIT_PORT = '8095' }
     foreach ($linha in Get-Content .env) {
         if ($linha -match '^APP_PORT=(\d+)\s*$') { $valores.APP_PORT = $Matches[1] }
+        if ($linha -match '^MAILPIT_PORT=(\d+)\s*$') { $valores.MAILPIT_PORT = $Matches[1] }
     }
     return $valores
 }
@@ -63,7 +64,7 @@ function Test-PortaOcupada([int]$Porta) {
 function Test-Portas($Valores) {
     $rodando = (Invoke-Sondagem { docker compose ps -q --status running api }).Saida
     if ($rodando) { return }
-    foreach ($porta in @($Valores.APP_PORT)) {
+    foreach ($porta in @($Valores.APP_PORT, $Valores.MAILPIT_PORT)) {
         if (Test-PortaOcupada ([int]$porta)) {
             $dono = docker ps --filter "publish=$porta" --format '{{.Names}}' | Select-Object -First 1
             $complemento = if ($dono) { " pelo container $dono" } else { '' }
@@ -82,6 +83,7 @@ function Start-Stack {
     Write-Host ''
     Write-Host 'notifica-api no ar:' -ForegroundColor Green
     Write-Host "  Saúde:     http://localhost:$($valores.APP_PORT)/health"
+    Write-Host "  E-mails:   http://localhost:$($valores.MAILPIT_PORT)  (Mailpit: tudo que a API envia cai aqui)"
     Write-Host '  Chave dev: nt_dev_matheus_123  (cliente "Matheus", todos os escopos; só em desenvolvimento)'
     Write-Host "  Exemplo:   Invoke-RestMethod http://localhost:$($valores.APP_PORT)/v1/me -Headers @{ Authorization = 'Bearer nt_dev_matheus_123' }"
 }

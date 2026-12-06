@@ -20,6 +20,8 @@ ler_env() {
   fi
   APP_PORT="$(grep -E '^APP_PORT=' .env | cut -d= -f2 | tr -d '\r' || true)"
   APP_PORT="${APP_PORT:-8090}"
+  MAILPIT_PORT="$(grep -E '^MAILPIT_PORT=' .env | cut -d= -f2 | tr -d '\r' || true)"
+  MAILPIT_PORT="${MAILPIT_PORT:-8095}"
 }
 
 porta_ocupada() {
@@ -30,10 +32,12 @@ checar_portas() {
   if [[ -n "$(docker compose ps -q --status running api 2>/dev/null)" ]]; then
     return
   fi
-  if porta_ocupada "$APP_PORT"; then
-    dono="$(docker ps --filter "publish=$APP_PORT" --format '{{.Names}}' | head -n1)"
-    falha "porta $APP_PORT em uso${dono:+ pelo container $dono}. Pare o outro processo ou mude a porta no .env."
-  fi
+  for porta in "$APP_PORT" "$MAILPIT_PORT"; do
+    if porta_ocupada "$porta"; then
+      dono="$(docker ps --filter "publish=$porta" --format '{{.Names}}' | head -n1)"
+      falha "porta $porta em uso${dono:+ pelo container $dono}. Pare o outro processo ou mude a porta no .env."
+    fi
+  done
 }
 
 avisar_mnt_c() {
@@ -53,6 +57,7 @@ case "$acao" in
     echo
     echo "notifica-api no ar:"
     echo "  Saúde:     http://localhost:${APP_PORT}/health"
+    echo "  E-mails:   http://localhost:${MAILPIT_PORT}  (Mailpit: tudo que a API envia cai aqui)"
     echo "  Chave dev: nt_dev_matheus_123  (cliente \"Matheus\", todos os escopos; só em desenvolvimento)"
     echo "  Exemplo:   curl -s http://localhost:${APP_PORT}/v1/me -H 'Authorization: Bearer nt_dev_matheus_123'"
     ;;

@@ -10,6 +10,8 @@ import (
 
 	"github.com/Matheus-Henrique-Santos/notifica-api/internal/apikey"
 	"github.com/Matheus-Henrique-Santos/notifica-api/internal/clients"
+	"github.com/Matheus-Henrique-Santos/notifica-api/internal/messages"
+	"github.com/Matheus-Henrique-Santos/notifica-api/internal/templates"
 )
 
 // novoBanco sobe um PostgreSQL 17 descartável (Testcontainers) e aplica as migrations.
@@ -114,6 +116,58 @@ func TestIntegracao(t *testing.T) {
 		c, err := s.ClientByKeyHash(ctx, apikey.Hash("nt_dev_matheus_123"))
 		if err != nil || !c.Has(clients.ScopeAdmin) {
 			t.Fatalf("cliente dev: %+v %v", c, err)
+		}
+	})
+
+	t.Run("templates versionados e isolados por cliente; mensagens com status", func(t *testing.T) {
+		a, _, err := s.CreateClient(ctx, "Cliente A", []string{clients.ScopeAdmin})
+		if err != nil {
+			t.Fatal(err)
+		}
+		b, _, err := s.CreateClient(ctx, "Cliente B", []string{clients.ScopeAdmin})
+		if err != nil {
+			t.Fatal(err)
+		}
+		tpl := templates.Template{Name: "boas-vindas", Subject: "Oi {{.nome}}", Text: "Bem-vindo, {{.nome}}"}
+		v1, criou, err := s.SaveTemplate(ctx, a.ID, tpl)
+		if err != nil || !criou || v1.Version != 1 {
+			t.Fatalf("v1: %+v criou=%v err=%v", v1, criou, err)
+		}
+		igual, criou, err := s.SaveTemplate(ctx, a.ID, tpl)
+		if err != nil || criou || igual.Version != 1 {
+			t.Fatalf("igual: %+v criou=%v err=%v", igual, criou, err)
+		}
+		tpl.HTML = "<p>Oi {{.nome}}</p>"
+		v2, criou, err := s.SaveTemplate(ctx, a.ID, tpl)
+		if err != nil || !criou || v2.Version != 2 {
+			t.Fatalf("v2: %+v criou=%v err=%v", v2, criou, err)
+		}
+		if _, err := s.LatestTemplate(ctx, b.ID, "boas-vindas"); !errors.Is(err, templates.ErrNotFound) {
+			t.Fatalf("cliente B leu template de A: %v", err)
+		}
+
+		m, err := s.CreateMessage(ctx, messages.Message{ClientID: a.ID, Channel: "email", Recipient: "ana@exemplo.com",
+			Template: "boas-vindas", TemplateVersion: 2, Data: map[string]any{"nome": "Ana"}, Status: messages.StatusQueued})
+		if err != nil || m.ID == "" || m.Data["nome"] != "Ana" {
+			t.Fatalf("criar mensagem: %+v %v", m, err)
+		}
+		if _, err := s.FinishMessage(ctx, b.ID, m.ID, messages.StatusSent, ""); !errors.Is(err, messages.ErrNotFound) {
+			t.Fatalf("cliente B alterou mensagem de A: %v", err)
+		}
+		f, err := s.FinishMessage(ctx, a.ID, m.ID, messages.StatusFailed, "conexão recusada")
+		if err != nil || f.Status != "failed" || f.Error != "conexão recusada" || f.SentAt != nil {
+			t.Fatalf("failed: %+v %v", f, err)
+		}
+		f, err = s.FinishMessage(ctx, a.ID, m.ID, messages.StatusSent, "")
+		if err != nil || f.SentAt == nil {
+			t.Fatalf("sent: %+v %v", f, err)
+		}
+		if _, err := s.MessageByID(ctx, b.ID, m.ID); !errors.Is(err, messages.ErrNotFound) {
+			t.Fatalf("cliente B leu mensagem de A: %v", err)
+		}
+		if _, err := s.CreateMessage(ctx, messages.Message{ClientID: a.ID, Channel: "email", Recipient: "x@y.test",
+			Template: "boas-vindas", TemplateVersion: 9, Status: messages.StatusQueued}); err == nil {
+			t.Fatal("aceitou versão de template inexistente")
 		}
 	})
 }

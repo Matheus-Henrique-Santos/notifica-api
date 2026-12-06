@@ -21,6 +21,7 @@ import (
 
 	"github.com/Matheus-Henrique-Santos/notifica-api/internal/config"
 	"github.com/Matheus-Henrique-Santos/notifica-api/internal/httpapi"
+	"github.com/Matheus-Henrique-Santos/notifica-api/internal/mailer"
 	"github.com/Matheus-Henrique-Santos/notifica-api/internal/store"
 )
 
@@ -92,8 +93,18 @@ func serve(log *slog.Logger) error {
 	}
 
 	srv := &http.Server{
-		Addr:              fmt.Sprintf(":%d", cfg.Port),
-		Handler:           httpapi.New(s, s, log),
+		Addr: fmt.Sprintf(":%d", cfg.Port),
+		Handler: httpapi.New(httpapi.Deps{
+			Store: s,
+			DB:    s,
+			Mail: mailer.SMTP{
+				Host: cfg.SMTPHost, Port: cfg.SMTPPort,
+				Username: cfg.SMTPUsername, Password: cfg.SMTPPassword,
+				Timeout: 10 * time.Second,
+			},
+			From: cfg.MailFrom,
+			Log:  log,
+		}),
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       15 * time.Second,
 		WriteTimeout:      15 * time.Second,

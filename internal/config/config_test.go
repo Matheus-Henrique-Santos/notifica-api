@@ -14,7 +14,7 @@ func TestPadroes(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if c.Port != 8090 || c.AppEnv != "production" || c.DevSeed || c.AutoMigrate {
+	if c.Port != 8090 || c.AppEnv != "production" || c.DevSeed || c.AutoMigrate || c.SMTPHost != "localhost" || c.SMTPPort != 1025 {
 		t.Fatalf("padrões inesperados: %+v", c)
 	}
 }
@@ -44,6 +44,8 @@ func TestErros(t *testing.T) {
 		{"DATABASE_URL": "postgres://x", "PORT": "abc"},
 		{"DATABASE_URL": "postgres://x", "PORT": "70000"},
 		{"DATABASE_URL": "postgres://x", "AUTO_MIGRATE": "talvez"},
+		{"DATABASE_URL": "postgres://x", "SMTP_PORT": "0"},
+		{"DATABASE_URL": "postgres://x", "MAIL_FROM": "sem arroba"},
 	}
 	for _, m := range casos {
 		if _, err := Load(env(m)); err == nil {

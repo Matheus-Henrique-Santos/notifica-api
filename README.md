@@ -12,6 +12,8 @@ Nasceu de uma necessidade repetida nos meus projetos: lembretes de agendamento d
 | HTTP | `net/http` da biblioteca padrão | Os padrões `MÉTODO /caminho` do Go 1.22+ cobrem o roteamento sem dependência extra. |
 | Banco | PostgreSQL 17 + pgx v5 | Fonte da verdade e, na fase C, também a fila (River) — outbox transacional sem Redis. |
 | Migrations | goose, embutidas no binário | `notifica migrate` ou `AUTO_MIGRATE=true`; não depende de arquivos no servidor. |
+| E-mail | `net/smtp` + `mime/multipart` da biblioteca padrão | Texto + HTML (multipart/alternative), quoted-printable; com usuário configurado exige STARTTLS antes de autenticar. |
+| Templates | `text/template` (assunto/texto) e `html/template` (HTML) | HTML escapa as variáveis; variável faltando é erro 422, nunca `<no value>`. |
 | Autenticação | Chave de API por cliente (`Bearer nt_…`) | Só o SHA-256 da chave fica no banco; escopos por chave; clientes isolados entre si. |
 | Erros | RFC 9457 (`application/problem+json`) com `code` estável | O cliente trata pelo código, não pelo texto. |
 | Testes | `go test` + Testcontainers (PostgreSQL real) | Constraint e migration testadas no banco de verdade, não em mock. |
@@ -19,7 +21,7 @@ Nasceu de uma necessidade repetida nos meus projetos: lembretes de agendamento d
 ## Roadmap
 
 - [x] **A** — scaffold, CI, chave de API multi-cliente, migrations, Docker e scripts de desenvolvimento
-- [ ] **B** — e-mail (SMTP; Mailpit no dev) e templates por cliente com variáveis
+- [x] **B** — e-mail (SMTP; Mailpit no dev) e templates versionados por cliente (envio síncrono até a fase C)
 - [ ] **C** — fila no PostgreSQL (River), tentativas com backoff, deduplicação por chave, agendamento (`send_at`)
 - [ ] **D** — preferências do destinatário, opt-out por link e horário de silêncio
 - [ ] **E** — WhatsApp Cloud API e Web Push (VAPID)
@@ -27,20 +29,39 @@ Nasceu de uma necessidade repetida nos meus projetos: lembretes de agendamento d
 - [ ] **G** — OpenAPI 3.1, SDK TypeScript e pacote Laravel
 - [ ] **H** — revisão de ponta a ponta (domínio, segurança e documentação)
 
-## API (fase A)
+## API
 
-| Método | Rota | Autenticação | Resposta |
+Todas as rotas `/v1` exigem `Authorization: Bearer nt_…`. Cada cliente só enxerga os próprios templates e mensagens (de outro cliente → `404`).
+
+| Método | Rota | Escopo | Resposta |
 |---|---|---|---|
 | GET | `/health` | pública | `200 {"status":"ok","database":"up"}` ou `503` se o banco cair |
-| GET | `/v1/me` | `Bearer nt_…` | `200 {"id","name","scopes"}` — quem é o cliente da chave |
+| GET | `/v1/me` | qualquer | `200 {"id","name","scopes"}` — quem é o cliente da chave |
+| PUT | `/v1/templates/{nome}` | `messages:write` | `201` versão nova · `200` conteúdo igual ao da última (idempotente) · `422 invalid_template` |
+| GET | `/v1/templates/{nome}` | `messages:read` | `200` última versão · `404` |
+| POST | `/v1/messages` | `messages:write` | `201 {"id","status":"sent",…}` · `422` (`unsupported_channel`, `invalid_recipient`, `unknown_template`, `missing_variable`) · `502 delivery_failed` com `messageId` |
+| GET | `/v1/messages/{id}` | `messages:read` | `200` com `status` (`queued`/`sent`/`failed`), `error`, `sentAt` · `404` |
 
-Sem chave, chave malformada, inexistente ou revogada: `401` com `WWW-Authenticate: Bearer` e
+Erros seguem a RFC 9457, sempre com `code`:
 
 ```json
 {"type":"about:blank","title":"Unauthorized","status":401,"code":"unauthorized","detail":"chave de API inválida ou revogada"}
 ```
 
-Escopos: `messages:write`, `messages:read` e `admin` (que inclui os outros). Rotas novas exigem o escopo correspondente (`403 insufficient_scope`).
+Escopos: `messages:write`, `messages:read` e `admin` (que inclui os outros).
+
+### Exemplo: lembrete de revisão do Torque
+
+```bash
+H='Authorization: Bearer nt_dev_matheus_123'
+curl -X PUT http://localhost:8090/v1/templates/lembrete-revisao -H "$H" -H 'content-type: application/json' \
+  -d '{"subject":"Revisão do {{.placa}} amanhã","text":"Olá, {{.nome}}! Sua revisão é às {{.hora}}.","html":"<p>Olá, <b>{{.nome}}</b>! Sua revisão é às {{.hora}}.</p>"}'
+
+curl http://localhost:8090/v1/messages -H "$H" -H 'content-type: application/json' \
+  -d '{"channel":"email","to":"ana@exemplo.com","template":"lembrete-revisao","data":{"placa":"ABC1D23","nome":"Ana","hora":"09:00"}}'
+```
+
+O e-mail aparece no Mailpit em http://localhost:8095. Mudar o conteúdo do template cria a versão 2; mensagens antigas guardam a versão usada.
 
 ### Criar a chave de um sistema cliente
 
@@ -71,9 +92,10 @@ cd ~/notifica-api
 ./dev.sh          # status | logs | down | reset (-y pula a confirmação)
 ```
 
-O script confere o Docker, cria o `.env`, recusa a porta se estiver ocupada, sobe PostgreSQL + API, aplica as migrations, espera o healthcheck e imprime:
+O script confere o Docker, cria o `.env`, recusa as portas se estiverem ocupadas, sobe PostgreSQL + Mailpit + API, aplica as migrations, espera o healthcheck e imprime:
 
 - API: http://localhost:8090 (só em 127.0.0.1; mude `APP_PORT` no `.env` se precisar)
+- Caixa de e-mails de teste (Mailpit): http://localhost:8095 (`MAILPIT_PORT`)
 - **Chave de desenvolvimento:** `nt_dev_matheus_123` (cliente "Matheus", todos os escopos)
 
 ```bash
@@ -81,6 +103,19 @@ curl -s http://localhost:8090/v1/me -H 'Authorization: Bearer nt_dev_matheus_123
 ```
 
 A chave de desenvolvimento só é criada com `DEV_SEED=true`; com `APP_ENV=production` o serviço **recusa subir** se `DEV_SEED` estiver ligado, porque essa chave é pública.
+
+### Variáveis de ambiente
+
+| Variável | Padrão | Uso |
+|---|---|---|
+| `DATABASE_URL` | — (obrigatória) | conexão PostgreSQL |
+| `PORT` | `8090` | porta HTTP |
+| `APP_ENV` | `production` | `local` no compose de desenvolvimento |
+| `DEV_SEED` | `false` | cria o cliente "Matheus"; recusado em `production` |
+| `AUTO_MIGRATE` | `false` | aplica migrations ao subir (ou use `notifica migrate`) |
+| `SMTP_HOST` / `SMTP_PORT` | `localhost` / `1025` | servidor SMTP |
+| `SMTP_USERNAME` / `SMTP_PASSWORD` | vazios | com usuário, o envio exige STARTTLS |
+| `MAIL_FROM` | `notifica-api <nao-responda@notifica.test>` | remetente |
 
 ## Desenvolvimento
 
@@ -97,7 +132,10 @@ internal/apikey       # geração, formato e hash das chaves
 internal/clients      # cliente de API e escopos
 internal/config       # variáveis de ambiente (valida DEV_SEED x produção)
 internal/httpapi      # rotas, autenticação, problem+json
+internal/mailer       # montagem MIME e envio SMTP
+internal/messages     # mensagem e estados
 internal/store        # pgx + migrations goose embutidas
+internal/templates    # validação e renderização (texto e HTML com escape)
 ```
 
 ## Licença
