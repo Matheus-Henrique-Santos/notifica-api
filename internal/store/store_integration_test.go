@@ -1,0 +1,119 @@
+package store
+
+import (
+	"context"
+	"errors"
+	"testing"
+
+	"github.com/testcontainers/testcontainers-go"
+	"github.com/testcontainers/testcontainers-go/modules/postgres"
+
+	"github.com/Matheus-Henrique-Santos/notifica-api/internal/apikey"
+	"github.com/Matheus-Henrique-Santos/notifica-api/internal/clients"
+)
+
+// novoBanco sobe um PostgreSQL 17 descartável (Testcontainers) e aplica as migrations.
+func novoBanco(t *testing.T) *Store {
+	t.Helper()
+	if testing.Short() {
+		t.Skip("integração com Docker; rode sem -short")
+	}
+	ctx := context.Background()
+	ctr, err := postgres.Run(ctx, "postgres:17-alpine",
+		postgres.WithDatabase("notifica"),
+		postgres.WithUsername("notifica"),
+		postgres.WithPassword("notifica"),
+		postgres.BasicWaitStrategies(),
+	)
+	t.Cleanup(func() { _ = testcontainers.TerminateContainer(ctr) })
+	if err != nil {
+		t.Fatal(err)
+	}
+	dsn, err := ctr.ConnectionString(ctx, "sslmode=disable")
+	if err != nil {
+		t.Fatal(err)
+	}
+	s, err := Open(ctx, dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(s.Close)
+	if n, err := s.Migrate(ctx); err != nil || n == 0 {
+		t.Fatalf("migrate: n=%d err=%v", n, err)
+	}
+	return s
+}
+
+func TestIntegracao(t *testing.T) {
+	s := novoBanco(t)
+	ctx := context.Background()
+
+	t.Run("migrations são idempotentes", func(t *testing.T) {
+		n, err := s.Migrate(ctx)
+		if err != nil || n != 0 {
+			t.Fatalf("2ª execução: n=%d err=%v", n, err)
+		}
+	})
+
+	t.Run("cliente criado é encontrado pelo hash da chave", func(t *testing.T) {
+		c, key, err := s.CreateClient(ctx, "Torque", []string{clients.ScopeMessagesWrite})
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := s.ClientByKeyHash(ctx, apikey.Hash(key))
+		if err != nil || got.ID != c.ID || got.Name != "Torque" || len(got.Scopes) != 1 {
+			t.Fatalf("got=%+v err=%v", got, err)
+		}
+		var guardado []byte
+		if err := s.Pool.QueryRow(ctx, `SELECT key_hash FROM api_clients WHERE id = $1`, c.ID).Scan(&guardado); err != nil {
+			t.Fatal(err)
+		}
+		if string(guardado) == key {
+			t.Fatal("a chave em claro foi gravada")
+		}
+	})
+
+	t.Run("chave desconhecida ou cliente revogado → ErrNotFound", func(t *testing.T) {
+		if _, err := s.ClientByKeyHash(ctx, apikey.Hash("nt_nao_existe_123")); !errors.Is(err, clients.ErrNotFound) {
+			t.Fatalf("err=%v", err)
+		}
+		c, key, err := s.CreateClient(ctx, "Meus Gastos", []string{clients.ScopeMessagesRead})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.Pool.Exec(ctx, `UPDATE api_clients SET active = false, revoked_at = now() WHERE id = $1`, c.ID); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.ClientByKeyHash(ctx, apikey.Hash(key)); !errors.Is(err, clients.ErrNotFound) {
+			t.Fatalf("revogado ainda autentica: %v", err)
+		}
+	})
+
+	t.Run("escopo ou nome inválido é recusado", func(t *testing.T) {
+		if _, _, err := s.CreateClient(ctx, "X", []string{"root"}); err == nil {
+			t.Fatal("aceitou escopo desconhecido")
+		}
+		if _, _, err := s.CreateClient(ctx, "   ", []string{clients.ScopeAdmin}); err == nil {
+			t.Fatal("aceitou nome vazio")
+		}
+	})
+
+	t.Run("seed do cliente dev é idempotente", func(t *testing.T) {
+		criou, err := s.EnsureDevClient(ctx, "nt_dev_matheus_123")
+		if err != nil || !criou {
+			t.Fatalf("1ª: criou=%v err=%v", criou, err)
+		}
+		criou, err = s.EnsureDevClient(ctx, "nt_dev_matheus_123")
+		if err != nil || criou {
+			t.Fatalf("2ª: criou=%v err=%v", criou, err)
+		}
+		var n int
+		if err := s.Pool.QueryRow(ctx, `SELECT count(*) FROM api_clients WHERE name = 'Matheus'`).Scan(&n); err != nil || n != 1 {
+			t.Fatalf("clientes Matheus = %d (%v)", n, err)
+		}
+		c, err := s.ClientByKeyHash(ctx, apikey.Hash("nt_dev_matheus_123"))
+		if err != nil || !c.Has(clients.ScopeAdmin) {
+			t.Fatalf("cliente dev: %+v %v", c, err)
+		}
+	})
+}

@@ -1,0 +1,41 @@
+name: notifica-api
+
+services:
+  db:
+    image: postgres:17-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: notifica
+      POSTGRES_USER: notifica
+      POSTGRES_PASSWORD: notifica
+    volumes:
+      - db:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U notifica -d notifica"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+
+  api:
+    build: .
+    image: notifica-api:dev
+    restart: unless-stopped
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      PORT: "8090"
+      DATABASE_URL: postgres://notifica:notifica@db:5432/notifica?sslmode=disable
+      APP_ENV: ${APP_ENV:-local}
+      DEV_SEED: ${DEV_SEED:-true}
+      AUTO_MIGRATE: "true"
+    ports:
+      - "127.0.0.1:${APP_PORT:-8090}:8090"
+    healthcheck:
+      test: ["CMD", "/notifica", "healthcheck"]
+      interval: 3s
+      timeout: 3s
+      retries: 30
+
+volumes:
+  db:

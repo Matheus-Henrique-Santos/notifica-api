@@ -1,0 +1,155 @@
+// Package httpapi expõe a API HTTP do notifica-api.
+//
+// Usa o roteador da biblioteca padrão (padrões "MÉTODO /caminho" do Go 1.22+),
+// o que dispensa dependência de roteador externo.
+package httpapi
+
+import (
+	"context"
+	"errors"
+	"log/slog"
+	"net/http"
+	"time"
+
+	"github.com/Matheus-Henrique-Santos/notifica-api/internal/apikey"
+	"github.com/Matheus-Henrique-Santos/notifica-api/internal/clients"
+)
+
+// ClientStore encontra o cliente ativo dono do hash de uma chave.
+type ClientStore interface {
+	ClientByKeyHash(ctx context.Context, hash []byte) (clients.Client, error)
+}
+
+// Pinger confere se o banco responde (usado no /health).
+type Pinger interface {
+	Ping(ctx context.Context) error
+}
+
+type server struct {
+	clients ClientStore
+	db      Pinger
+	log     *slog.Logger
+}
+
+type ctxKey struct{}
+
+// New monta o handler com as rotas públicas e as autenticadas em /v1/.
+func New(store ClientStore, db Pinger, log *slog.Logger) http.Handler {
+	s := &server{clients: store, db: db, log: log}
+
+	v1 := http.NewServeMux()
+	v1.HandleFunc("GET /v1/me", s.me)
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /health", s.health)
+	mux.Handle("/v1/", s.authenticate(v1))
+
+	return s.recoverer(s.accessLog(mux))
+}
+
+// ClientFrom devolve o cliente autenticado da requisição.
+func ClientFrom(ctx context.Context) (clients.Client, bool) {
+	c, ok := ctx.Value(ctxKey{}).(clients.Client)
+	return c, ok
+}
+
+func (s *server) health(w http.ResponseWriter, r *http.Request) {
+	ctx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
+	defer cancel()
+	if err := s.db.Ping(ctx); err != nil {
+		s.log.Warn("health: banco indisponível", "err", err)
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"status": "down", "database": "down"})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"status": "ok", "database": "up"})
+}
+
+type meResponse struct {
+	ID     string   `json:"id"`
+	Name   string   `json:"name"`
+	Scopes []string `json:"scopes"`
+}
+
+func (s *server) me(w http.ResponseWriter, r *http.Request) {
+	c, _ := ClientFrom(r.Context())
+	writeJSON(w, http.StatusOK, meResponse{ID: c.ID, Name: c.Name, Scopes: c.Scopes})
+}
+
+func (s *server) authenticate(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		key, err := apikey.FromAuthorization(r.Header.Get("Authorization"))
+		if err != nil {
+			unauthorized(w, "envie Authorization: Bearer nt_...")
+			return
+		}
+		c, err := s.clients.ClientByKeyHash(r.Context(), apikey.Hash(key))
+		switch {
+		case errors.Is(err, clients.ErrNotFound):
+			unauthorized(w, "chave de API inválida ou revogada")
+			return
+		case err != nil:
+			s.log.Error("auth: falha ao consultar cliente", "err", err, "key", apikey.Display(key))
+			writeProblem(w, http.StatusServiceUnavailable, "unavailable", "tente novamente em instantes")
+			return
+		}
+		next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), ctxKey{}, c)))
+	})
+}
+
+// RequireScope recusa com 403 quem não tem o escopo (admin passa sempre).
+func RequireScope(scope string, next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		c, ok := ClientFrom(r.Context())
+		if !ok {
+			unauthorized(w, "autenticação obrigatória")
+			return
+		}
+		if !c.Has(scope) {
+			writeProblem(w, http.StatusForbidden, "insufficient_scope", "a chave não tem o escopo "+scope)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func unauthorized(w http.ResponseWriter, detail string) {
+	w.Header().Set("WWW-Authenticate", `Bearer realm="notifica-api"`)
+	writeProblem(w, http.StatusUnauthorized, "unauthorized", detail)
+}
+
+type statusRecorder struct {
+	http.ResponseWriter
+	status int
+}
+
+func (r *statusRecorder) WriteHeader(code int) {
+	r.status = code
+	r.ResponseWriter.WriteHeader(code)
+}
+
+func (s *server) accessLog(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		inicio := time.Now()
+		rec := &statusRecorder{ResponseWriter: w, status: http.StatusOK}
+		next.ServeHTTP(rec, r)
+		if r.URL.Path == "/health" {
+			return
+		}
+		s.log.Info("http", "method", r.Method, "path", r.URL.Path, "status", rec.status, "ms", time.Since(inicio).Milliseconds())
+	})
+}
+
+func (s *server) recoverer(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		defer func() {
+			if v := recover(); v != nil {
+				if v == http.ErrAbortHandler {
+					panic(v)
+				}
+				s.log.Error("panic", "value", v, "path", r.URL.Path)
+				writeProblem(w, http.StatusInternalServerError, "internal_error", "")
+			}
+		}()
+		next.ServeHTTP(w, r)
+	})
+}

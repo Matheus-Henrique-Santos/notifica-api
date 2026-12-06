@@ -1,0 +1,181 @@
+// Comando notifica: servidor HTTP e tarefas de operação.
+//
+//	notifica serve                              # padrão
+//	notifica migrate                            # aplica as migrations
+//	notifica create-client --name Torque --scopes messages:write,messages:read
+//	notifica healthcheck                        # usado pelo HEALTHCHECK da imagem (sem shell)
+package main
+
+import (
+	"context"
+	"errors"
+	"flag"
+	"fmt"
+	"log/slog"
+	"net/http"
+	"os"
+	"os/signal"
+	"strings"
+	"syscall"
+	"time"
+
+	"github.com/Matheus-Henrique-Santos/notifica-api/internal/config"
+	"github.com/Matheus-Henrique-Santos/notifica-api/internal/httpapi"
+	"github.com/Matheus-Henrique-Santos/notifica-api/internal/store"
+)
+
+func main() {
+	log := slog.New(slog.NewJSONHandler(os.Stdout, nil))
+	cmd, args := "serve", os.Args[1:]
+	if len(args) > 0 {
+		cmd, args = args[0], args[1:]
+	}
+	var err error
+	switch cmd {
+	case "serve":
+		err = serve(log)
+	case "migrate":
+		err = migrate(log)
+	case "create-client":
+		err = createClient(args)
+	case "healthcheck":
+		err = healthcheck()
+	default:
+		fmt.Fprintf(os.Stderr, "uso: notifica [serve|migrate|create-client|healthcheck]\n")
+		os.Exit(2)
+	}
+	if err != nil {
+		log.Error(cmd+" falhou", "err", err)
+		os.Exit(1)
+	}
+}
+
+func openStore(ctx context.Context) (config.Config, *store.Store, error) {
+	cfg, err := config.FromEnv()
+	if err != nil {
+		return cfg, nil, err
+	}
+	s, err := store.Open(ctx, cfg.DatabaseURL)
+	if err != nil {
+		return cfg, nil, err
+	}
+	if err := s.WaitReady(ctx, 30*time.Second); err != nil {
+		s.Close()
+		return cfg, nil, err
+	}
+	return cfg, s, nil
+}
+
+func serve(log *slog.Logger) error {
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	cfg, s, err := openStore(ctx)
+	if err != nil {
+		return err
+	}
+	defer s.Close()
+
+	if cfg.AutoMigrate {
+		n, err := s.Migrate(ctx)
+		if err != nil {
+			return err
+		}
+		log.Info("migrations aplicadas", "novas", n)
+	}
+	if cfg.DevSeed {
+		criou, err := s.EnsureDevClient(ctx, config.DevKey)
+		if err != nil {
+			return err
+		}
+		log.Info("cliente de desenvolvimento pronto", "nome", "Matheus", "chave", config.DevKey, "criado_agora", criou)
+	}
+
+	srv := &http.Server{
+		Addr:              fmt.Sprintf(":%d", cfg.Port),
+		Handler:           httpapi.New(s, s, log),
+		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       15 * time.Second,
+		WriteTimeout:      15 * time.Second,
+		IdleTimeout:       60 * time.Second,
+		MaxHeaderBytes:    16 << 10,
+	}
+	erros := make(chan error, 1)
+	go func() {
+		log.Info("notifica-api ouvindo", "porta", cfg.Port, "ambiente", cfg.AppEnv)
+		erros <- srv.ListenAndServe()
+	}()
+
+	select {
+	case err := <-erros:
+		if !errors.Is(err, http.ErrServerClosed) {
+			return err
+		}
+		return nil
+	case <-ctx.Done():
+		log.Info("encerrando (aguarda requisições em andamento)")
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		return srv.Shutdown(shutdownCtx)
+	}
+}
+
+func migrate(log *slog.Logger) error {
+	ctx := context.Background()
+	_, s, err := openStore(ctx)
+	if err != nil {
+		return err
+	}
+	defer s.Close()
+	n, err := s.Migrate(ctx)
+	if err != nil {
+		return err
+	}
+	log.Info("migrations aplicadas", "novas", n)
+	return nil
+}
+
+func createClient(args []string) error {
+	fs := flag.NewFlagSet("create-client", flag.ContinueOnError)
+	name := fs.String("name", "", "nome do sistema cliente (ex.: Torque)")
+	scopes := fs.String("scopes", "messages:write,messages:read", "escopos separados por vírgula (messages:write, messages:read, admin)")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	ctx := context.Background()
+	_, s, err := openStore(ctx)
+	if err != nil {
+		return err
+	}
+	defer s.Close()
+	var lista []string
+	for _, sc := range strings.Split(*scopes, ",") {
+		if sc = strings.TrimSpace(sc); sc != "" {
+			lista = append(lista, sc)
+		}
+	}
+	c, key, err := s.CreateClient(ctx, *name, lista)
+	if err != nil {
+		return err
+	}
+	fmt.Printf("Cliente %q criado (id %s, escopos %s).\n", c.Name, c.ID, strings.Join(c.Scopes, ","))
+	fmt.Printf("Chave de API (guarde agora; ela não é mostrada de novo):\n%s\n", key)
+	return nil
+}
+
+func healthcheck() error {
+	port := os.Getenv("PORT")
+	if port == "" {
+		port = "8090"
+	}
+	client := &http.Client{Timeout: 2 * time.Second}
+	resp, err := client.Get("http://127.0.0.1:" + port + "/health")
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("health respondeu %d", resp.StatusCode)
+	}
+	return nil
+}

@@ -1,0 +1,6 @@
+.git
+.github
+.env
+*.md
+dev.sh
+dev.ps1
