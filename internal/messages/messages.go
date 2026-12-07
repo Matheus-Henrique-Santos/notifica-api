@@ -11,6 +11,8 @@ const (
 	StatusQueued = "queued"
 	StatusSent   = "sent"
 	StatusFailed = "failed"
+	// StatusSuppressed: o destinatário desligou o canal; nada é enviado.
+	StatusSuppressed = "suppressed"
 )
 
 // ChannelEmail é o único canal por enquanto (WhatsApp e push entram na fase E).
@@ -24,7 +26,8 @@ type Message struct {
 	ID              string
 	ClientID        string
 	Channel         string
-	Recipient       string
+	Recipient       string // endereço efetivo (e-mail)
+	RecipientID     string // external_id do destinatário cadastrado, se usado
 	Template        string
 	TemplateVersion int
 	Data            map[string]any

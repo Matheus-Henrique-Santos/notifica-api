@@ -12,6 +12,7 @@ import (
 	"github.com/Matheus-Henrique-Santos/notifica-api/internal/apikey"
 	"github.com/Matheus-Henrique-Santos/notifica-api/internal/clients"
 	"github.com/Matheus-Henrique-Santos/notifica-api/internal/messages"
+	"github.com/Matheus-Henrique-Santos/notifica-api/internal/recipients"
 	"github.com/Matheus-Henrique-Santos/notifica-api/internal/templates"
 )
 
@@ -189,6 +190,43 @@ func TestIntegracao(t *testing.T) {
 		if _, _, err := s.InsertMessage(ctx, messages.Message{ClientID: a.ID, Channel: "email", Recipient: "x@y.test",
 			Template: "boas-vindas", TemplateVersion: 9}, semFila); err == nil {
 			t.Fatal("aceitou versão de template inexistente")
+		}
+	})
+
+	t.Run("destinatários: upsert, preferências, descadastro, suppressed sem job e isolamento", func(t *testing.T) {
+		a, _, _ := s.CreateClient(ctx, "Cliente D", []string{clients.ScopeAdmin})
+		b, _, _ := s.CreateClient(ctx, "Cliente E", []string{clients.ScopeAdmin})
+		r, criou, err := s.UpsertRecipient(ctx, a.ID, recipients.Recipient{ExternalID: "c-42", Email: "ana@exemplo.com", Timezone: "America/Manaus"})
+		if err != nil || !criou || !r.Channels.Email || r.Quiet != nil {
+			t.Fatalf("1º upsert: %+v %v %v", r, criou, err)
+		}
+		if _, criou, err = s.UpsertRecipient(ctx, a.ID, recipients.Recipient{ExternalID: "c-42", Email: "nova@exemplo.com", Timezone: "America/Manaus"}); err != nil || criou {
+			t.Fatalf("2º upsert criou de novo: %v %v", criou, err)
+		}
+		q := &recipients.QuietHours{Start: 22 * 60, End: 7 * 60}
+		r, err = s.SetPreferences(ctx, a.ID, "c-42", recipients.Channels{Email: true, WhatsApp: false, Push: true}, q)
+		if err != nil || r.Email != "nova@exemplo.com" || r.Channels.WhatsApp || r.Quiet == nil || *r.Quiet != *q {
+			t.Fatalf("preferências: %+v %v", r, err)
+		}
+		if _, err := s.Recipient(ctx, b.ID, "c-42"); !errors.Is(err, recipients.ErrNotFound) {
+			t.Fatalf("cliente E leu destinatário de D: %v", err)
+		}
+		if _, err := s.DisableChannel(ctx, b.ID, "c-42", "email"); !errors.Is(err, recipients.ErrNotFound) {
+			t.Fatalf("cliente E descadastrou destinatário de D: %v", err)
+		}
+		r, err = s.DisableChannel(ctx, a.ID, "c-42", "email")
+		if err != nil || r.Channels.Email || r.Quiet == nil {
+			t.Fatalf("descadastro: %+v %v", r, err)
+		}
+		if _, err := s.SaveTemplate(ctx, a.ID, templates.Template{Name: "t", Subject: "s", Text: "x"}); err != nil {
+			t.Fatal(err)
+		}
+		chamou := false
+		m, criou, err := s.InsertMessage(ctx, messages.Message{ClientID: a.ID, Channel: "email", Recipient: r.Email, RecipientID: "c-42",
+			Template: "t", TemplateVersion: 1, Status: messages.StatusSuppressed},
+			func(context.Context, pgx.Tx, messages.Message) error { chamou = true; return nil })
+		if err != nil || !criou || chamou || m.Status != "suppressed" || m.RecipientID != "c-42" {
+			t.Fatalf("suppressed: %+v criou=%v agendou=%v err=%v", m, criou, chamou, err)
 		}
 	})
 }

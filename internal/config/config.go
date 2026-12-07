@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/mail"
+	"net/url"
 	"os"
 	"strconv"
 	"strings"
@@ -23,7 +24,14 @@ type Config struct {
 	SMTPUsername string
 	SMTPPassword string
 	MailFrom     string
+
+	// PublicBaseURL monta links públicos (descadastro); UnsubscribeSecret assina esses links.
+	PublicBaseURL     string
+	UnsubscribeSecret string
 }
+
+// devUnsubscribeSecret só vale fora de production (lá UNSUBSCRIBE_SECRET é obrigatório).
+const devUnsubscribeSecret = "dev-unsubscribe-secret-nao-use-em-producao"
 
 // DevKey é a chave do cliente de desenvolvimento "Matheus" (só com DEV_SEED=true fora de production).
 const DevKey = "nt_dev_matheus_123"
@@ -40,6 +48,9 @@ func Load(getenv func(string) string) (Config, error) {
 		SMTPUsername: getenv("SMTP_USERNAME"),
 		SMTPPassword: getenv("SMTP_PASSWORD"),
 		MailFrom:     orDefault(getenv("MAIL_FROM"), "notifica-api <nao-responda@notifica.test>"),
+
+		PublicBaseURL:     strings.TrimRight(orDefault(getenv("PUBLIC_BASE_URL"), "http://localhost:8090"), "/"),
+		UnsubscribeSecret: getenv("UNSUBSCRIBE_SECRET"),
 	}
 	if c.AppEnv == "" {
 		c.AppEnv = "production"
@@ -65,6 +76,9 @@ func Load(getenv func(string) string) (Config, error) {
 	if c.AutoMigrate, err = parseBool(getenv, "AUTO_MIGRATE"); err != nil {
 		return c, err
 	}
+	if c.UnsubscribeSecret == "" && c.AppEnv != "production" {
+		c.UnsubscribeSecret = devUnsubscribeSecret
+	}
 	return c, c.validate()
 }
 
@@ -78,8 +92,14 @@ func (c Config) validate() error {
 	if _, err := mail.ParseAddress(c.MailFrom); err != nil {
 		return fmt.Errorf("config: MAIL_FROM inválido %q", c.MailFrom)
 	}
+	if u, err := url.Parse(c.PublicBaseURL); err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return fmt.Errorf("config: PUBLIC_BASE_URL inválida %q (ex.: https://notifica.exemplo.com)", c.PublicBaseURL)
+	}
 	if c.DevSeed && c.AppEnv == "production" {
 		return errors.New("config: DEV_SEED=true é recusado com APP_ENV=production (a chave de desenvolvimento é pública)")
+	}
+	if len(c.UnsubscribeSecret) < 32 {
+		return errors.New("config: UNSUBSCRIBE_SECRET deve ter ao menos 32 caracteres (obrigatório em production)")
 	}
 	return nil
 }

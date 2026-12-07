@@ -12,6 +12,7 @@ import (
 
 	"github.com/Matheus-Henrique-Santos/notifica-api/internal/apikey"
 	"github.com/Matheus-Henrique-Santos/notifica-api/internal/clients"
+	"github.com/Matheus-Henrique-Santos/notifica-api/internal/optout"
 )
 
 const (
@@ -19,6 +20,8 @@ const (
 	chaveLeitor = "nt_leitor_chave_de_teste"
 	chaveOutro  = "nt_outro_cliente_de_teste"
 )
+
+const segredoTeste = "segredo-de-teste-com-32-caracteres!"
 
 // agora fixo para os testes de send_at.
 var agora = time.Date(2026, 12, 7, 10, 0, 0, 0, time.UTC)
@@ -35,7 +38,9 @@ func novoAmbiente(t *testing.T) ambiente {
 	st.byHash[string(apikey.Hash(chaveLeitor))] = clients.Client{ID: "c1", Name: "Torque", Scopes: []string{clients.ScopeMessagesRead}}
 	st.byHash[string(apikey.Hash(chaveOutro))] = clients.Client{ID: "c2", Name: "Meus Gastos", Scopes: []string{clients.ScopeAdmin}}
 	return ambiente{
-		h:  New(Deps{Store: st, Queue: st, DB: fakeDB{}, Now: func() time.Time { return agora }, Log: slog.New(slog.NewTextHandler(io.Discard, nil))}),
+		h: New(Deps{Store: st, Queue: st, DB: fakeDB{}, Now: func() time.Time { return agora },
+			OptOut: optout.NewSigner(segredoTeste), BaseURL: "https://notifica.test/",
+			Log: slog.New(slog.NewTextHandler(io.Discard, nil))}),
 		st: st,
 	}
 }
@@ -218,5 +223,175 @@ func TestCorpoGrandeDemais(t *testing.T) {
 	body := `{"subject":"s","text":"` + strings.Repeat("a", maxBody) + `"}`
 	if rec := a.req("PUT", "/v1/templates/x", chaveTorque, body); rec.Code != 413 {
 		t.Fatalf("status %d", rec.Code)
+	}
+}
+
+func (a ambiente) postJSON(t *testing.T, path, chave, body string, out any) int {
+	t.Helper()
+	rec := a.req("POST", path, chave, body)
+	if out != nil {
+		_ = json.Unmarshal(rec.Body.Bytes(), out)
+	}
+	return rec.Code
+}
+
+func TestDestinatarioCadastroEPreferencias(t *testing.T) {
+	a := novoAmbiente(t)
+	rec := a.req("PUT", "/v1/recipients/cliente-42", chaveTorque, `{"email":"ana@exemplo.com","phone":"+5511987654321"}`)
+	var r recipientResponse
+	_ = json.Unmarshal(rec.Body.Bytes(), &r)
+	if rec.Code != 201 || r.Timezone != "America/Sao_Paulo" || !r.Channels.Email || r.QuietHours != nil {
+		t.Fatalf("PUT: %d %s", rec.Code, rec.Body)
+	}
+	if rec := a.req("PUT", "/v1/recipients/cliente-42", chaveTorque, `{"email":"ana@exemplo.com","timezone":"America/Manaus"}`); rec.Code != 200 {
+		t.Fatalf("2º PUT: %d", rec.Code)
+	}
+	for _, body := range []string{`{"phone":"11987654321"}`, `{"timezone":"Marte/Olympus"}`, `{"email":"x"}`} {
+		if rec := a.req("PUT", "/v1/recipients/cliente-42", chaveTorque, body); rec.Code != 422 || codigo(t, rec) != "invalid_recipient" {
+			t.Errorf("%s: %d", body, rec.Code)
+		}
+	}
+	if code := a.postJSON(t, "/v1/recipients/cliente-42/preferences", chaveTorque,
+		`{"channels":{"whatsapp":false},"quiet_hours":{"start":"22:00","end":"07:00"}}`, &r); code != 200 ||
+		!r.Channels.Email || r.Channels.WhatsApp || r.QuietHours == nil || r.QuietHours.Start != "22:00" || r.Timezone != "America/Manaus" {
+		t.Fatalf("preferências: %d %+v", code, r)
+	}
+	// Só canais: a janela continua; quiet_hours null desliga.
+	a.postJSON(t, "/v1/recipients/cliente-42/preferences", chaveTorque, `{"channels":{"push":false}}`, &r)
+	if r.QuietHours == nil || r.Channels.Push {
+		t.Fatalf("parcial: %+v", r)
+	}
+	a.postJSON(t, "/v1/recipients/cliente-42/preferences", chaveTorque, `{"quiet_hours":null}`, &r)
+	if r.QuietHours != nil {
+		t.Fatalf("null não desligou: %+v", r)
+	}
+	if code := a.postJSON(t, "/v1/recipients/cliente-42/preferences", chaveTorque, `{"quiet_hours":{"start":"25:00","end":"07:00"}}`, nil); code != 422 {
+		t.Fatalf("janela inválida: %d", code)
+	}
+	// Isolamento entre clientes.
+	if rec := a.req("GET", "/v1/recipients/cliente-42", chaveOutro, ""); rec.Code != 404 {
+		t.Fatalf("outro cliente viu o destinatário: %d", rec.Code)
+	}
+	if code := a.postJSON(t, "/v1/recipients/cliente-42/preferences", chaveOutro, `{"channels":{"email":false}}`, nil); code != 404 {
+		t.Fatalf("outro cliente mudou preferências: %d", code)
+	}
+}
+
+func TestMensagemParaDestinatario(t *testing.T) {
+	a := novoAmbiente(t)
+	a.req("PUT", "/v1/templates/lembrete", chaveTorque, corpoTemplate)
+	a.req("PUT", "/v1/templates/optout", chaveTorque, `{"subject":"Oi","text":"Sair: {{.UnsubscribeURL}}"}`)
+	a.req("PUT", "/v1/recipients/cliente-42", chaveTorque, `{"email":"ana@exemplo.com"}`)
+	a.req("PUT", "/v1/recipients/sem-email", chaveTorque, `{"phone":"+5511987654321"}`)
+	dados := `"data":{"placa":"X","nome":"Ana"}`
+
+	var mr messageResponse
+	if code := a.postJSON(t, "/v1/messages", chaveTorque, `{"channel":"email","recipient":"cliente-42","template":"lembrete",`+dados+`}`, &mr); code != 202 ||
+		mr.To != "ana@exemplo.com" || mr.Recipient != "cliente-42" || mr.SendAt != nil {
+		t.Fatalf("recipient: %d %+v", code, mr)
+	}
+	// {{.UnsubscribeURL}} só existe com recipient, assinado para ele e o canal.
+	if code := a.postJSON(t, "/v1/messages", chaveTorque, `{"channel":"email","recipient":"cliente-42","template":"optout","data":{}}`, &mr); code != 202 {
+		t.Fatalf("optout: %d", code)
+	}
+	url, _ := a.st.messages[mr.ID].Data["UnsubscribeURL"].(string)
+	token, ok := strings.CutPrefix(url, "https://notifica.test/v1/unsubscribe/")
+	if alvo, err := optout.NewSigner(segredoTeste).Verify(token); !ok || err != nil || alvo != (optout.Target{ClientID: "c1", ExternalID: "cliente-42", Channel: "email"}) {
+		t.Fatalf("UnsubscribeURL = %q (%v)", url, err)
+	}
+	if code := a.postJSON(t, "/v1/messages", chaveTorque, `{"channel":"email","to":"ana@exemplo.com","template":"optout","data":{}}`, nil); code != 422 {
+		t.Fatalf("optout sem recipient: %d", code)
+	}
+
+	casos := []struct{ body, code string }{
+		{`{"channel":"email","recipient":"nao-existe","template":"lembrete",` + dados + `}`, "unknown_recipient"},
+		{`{"channel":"email","recipient":"sem-email","template":"lembrete",` + dados + `}`, "recipient_without_email"},
+		{`{"channel":"email","to":"ana@exemplo.com","recipient":"cliente-42","template":"lembrete",` + dados + `}`, "invalid_recipient"},
+		{`{"channel":"email","template":"lembrete",` + dados + `}`, "invalid_recipient"},
+	}
+	for _, c := range casos {
+		if rec := a.req("POST", "/v1/messages", chaveTorque, c.body); rec.Code != 422 || codigo(t, rec) != c.code {
+			t.Errorf("%s: %d %s", c.body, rec.Code, rec.Body)
+		}
+	}
+	// O destinatário de um cliente não existe para outro.
+	a.req("PUT", "/v1/templates/lembrete", chaveOutro, corpoTemplate)
+	if rec := a.req("POST", "/v1/messages", chaveOutro, `{"channel":"email","recipient":"cliente-42","template":"lembrete",`+dados+`}`); codigo(t, rec) != "unknown_recipient" {
+		t.Fatalf("isolamento: %d %s", rec.Code, rec.Body)
+	}
+}
+
+func TestCanalDesligadoSuprime(t *testing.T) {
+	a := novoAmbiente(t)
+	a.req("PUT", "/v1/templates/lembrete", chaveTorque, corpoTemplate)
+	a.req("PUT", "/v1/recipients/cliente-42", chaveTorque, `{"email":"ana@exemplo.com"}`)
+	a.postJSON(t, "/v1/recipients/cliente-42/preferences", chaveTorque, `{"channels":{"email":false}}`, nil)
+	var mr messageResponse
+	code := a.postJSON(t, "/v1/messages", chaveTorque, `{"channel":"email","recipient":"cliente-42","template":"lembrete","data":{"placa":"X","nome":"Ana"}}`, &mr)
+	if code != 200 || mr.Status != "suppressed" {
+		t.Fatalf("canal desligado: %d %+v", code, mr)
+	}
+}
+
+func TestHorarioDeSilencioAdiaParaOFimDaJanela(t *testing.T) {
+	a := novoAmbiente(t)
+	a.req("PUT", "/v1/templates/lembrete", chaveTorque, corpoTemplate)
+	a.req("PUT", "/v1/recipients/sp", chaveTorque, `{"email":"sp@exemplo.com"}`)
+	a.req("PUT", "/v1/recipients/manaus", chaveTorque, `{"email":"am@exemplo.com","timezone":"America/Manaus"}`)
+	for _, id := range []string{"sp", "manaus"} {
+		a.postJSON(t, "/v1/recipients/"+id+"/preferences", chaveTorque, `{"quiet_hours":{"start":"22:00","end":"07:00"}}`, nil)
+	}
+	corpo := func(id, sendAt string) string {
+		return `{"channel":"email","recipient":"` + id + `","template":"lembrete","data":{"placa":"X","nome":"Ana"},"send_at":"` + sendAt + `"}`
+	}
+	var mr messageResponse
+	// 23:00 em SP → 07:00 do dia seguinte em SP (10:00Z).
+	a.postJSON(t, "/v1/messages", chaveTorque, corpo("sp", "2026-12-07T23:00:00-03:00"), &mr)
+	if mr.SendAt == nil || !mr.SendAt.Equal(time.Date(2026, 12, 8, 10, 0, 0, 0, time.UTC)) {
+		t.Fatalf("SP: %+v", mr.SendAt)
+	}
+	// O mesmo instante em Manaus é 22:00 → 07:00 de Manaus (11:00Z).
+	a.postJSON(t, "/v1/messages", chaveTorque, corpo("manaus", "2026-12-07T23:00:00-03:00"), &mr)
+	if mr.SendAt == nil || !mr.SendAt.Equal(time.Date(2026, 12, 8, 11, 0, 0, 0, time.UTC)) {
+		t.Fatalf("Manaus: %+v", mr.SendAt)
+	}
+	// Fora da janela o horário pedido é mantido.
+	a.postJSON(t, "/v1/messages", chaveTorque, corpo("sp", "2026-12-07T15:00:00-03:00"), &mr)
+	if mr.SendAt == nil || !mr.SendAt.Equal(time.Date(2026, 12, 7, 18, 0, 0, 0, time.UTC)) {
+		t.Fatalf("fora da janela: %+v", mr.SendAt)
+	}
+}
+
+func TestDescadastroPorLink(t *testing.T) {
+	a := novoAmbiente(t)
+	a.req("PUT", "/v1/recipients/cliente-42", chaveTorque, `{"email":"ana@exemplo.com"}`)
+	token := optout.NewSigner(segredoTeste).Token(optout.Target{ClientID: "c1", ExternalID: "cliente-42", Channel: "email"})
+
+	// GET só confirma (scanners de link não descadastram ninguém).
+	rec := do(a.h, "GET", "/v1/unsubscribe/"+token, "")
+	if rec.Code != 200 || !strings.Contains(rec.Body.String(), "<form method=\"post\">") || !strings.Contains(rec.Body.String(), "de Torque") {
+		t.Fatalf("GET: %d %s", rec.Code, rec.Body)
+	}
+	if !a.st.dest["c1/cliente-42"].Channels.Email {
+		t.Fatal("GET desligou o canal")
+	}
+	for range 2 { // repetir é inofensivo
+		if rec := do(a.h, "POST", "/v1/unsubscribe/"+token, ""); rec.Code != 200 || !strings.Contains(rec.Body.String(), "Descadastro concluído") {
+			t.Fatalf("POST: %d %s", rec.Code, rec.Body)
+		}
+	}
+	if a.st.dest["c1/cliente-42"].Channels.Email {
+		t.Fatal("canal continua ligado")
+	}
+	adulterado := token[:len(token)-3] + "AAA"
+	if rec := do(a.h, "POST", "/v1/unsubscribe/"+adulterado, ""); rec.Code != 400 {
+		t.Fatalf("token adulterado: %d", rec.Code)
+	}
+	outroSegredo := optout.NewSigner("outro-segredo-qualquer-com-32-chars").Token(optout.Target{ClientID: "c1", ExternalID: "cliente-42", Channel: "email"})
+	if rec := do(a.h, "GET", "/v1/unsubscribe/"+outroSegredo, ""); rec.Code != 400 {
+		t.Fatalf("outro segredo: %d", rec.Code)
+	}
+	if ct := rec.Header().Get("Content-Security-Policy"); !strings.Contains(ct, "default-src 'none'") {
+		t.Fatalf("CSP: %q", ct)
 	}
 }

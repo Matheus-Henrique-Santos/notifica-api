@@ -97,6 +97,25 @@ jobs:
           test "$(curl -s -o err.json -w '%{http_code}' localhost:8090/v1/messages -H "$H" -H "$J" \
             -d '{"channel":"email","to":"ana@exemplo.com","template":"lembrete","data":{"placa":"X","nome":"Y"},"send_at":"2020-01-01T00:00:00Z"}')" = 422
           jq -e '.code == "invalid_send_at"' err.json
+      - name: Destinatário, link de descadastro e canal suprimido
+        run: |
+          set -euo pipefail
+          H='Authorization: Bearer nt_dev_matheus_123'
+          J='content-type: application/json'
+          test "$(curl -s -o /dev/null -w '%{http_code}' -X PUT localhost:8090/v1/recipients/cliente-42 -H "$H" -H "$J" -d '{"email":"bia@exemplo.com"}')" = 201
+          curl -fsS localhost:8090/v1/recipients/cliente-42/preferences -H "$H" -H "$J" -d '{"channels":{"whatsapp":false}}' | jq -e '.channels.email and (.channels.whatsapp | not)'
+          curl -fsS -X PUT localhost:8090/v1/templates/aviso -H "$H" -H "$J" -d '{"subject":"Aviso","text":"Para sair: {{.UnsubscribeURL}}"}' > /dev/null
+          id=$(curl -fsS localhost:8090/v1/messages -H "$H" -H "$J" -d '{"channel":"email","recipient":"cliente-42","template":"aviso","data":{}}' | jq -r .id)
+          for _ in $(seq 1 60); do
+            [ "$(curl -fsS "localhost:8090/v1/messages/$id" -H "$H" | jq -r .status)" = sent ] && break
+            sleep 0.5
+          done
+          mid=$(curl -fsS 'localhost:8095/api/v1/search?query=to:bia@exemplo.com' | jq -r '.messages[0].ID')
+          link=$(curl -fsS "localhost:8095/api/v1/message/$mid" | jq -r .Text | grep -o 'http://localhost:8090/v1/unsubscribe/[A-Za-z0-9_.-]*')
+          curl -fsS "$link" | grep -q 'Confirmar descadastro'
+          curl -fsS -X POST "$link" | grep -q 'Descadastro concluído'
+          test "$(curl -s -o /dev/null -w '%{http_code}' -X POST "${link%???}AAA")" = 400
+          curl -fsS localhost:8090/v1/messages -H "$H" -H "$J" -d '{"channel":"email","recipient":"cliente-42","template":"aviso","data":{}}' | jq -e '.status == "suppressed"'
       - name: Reinício mantém o seed idempotente
         run: |
           docker compose restart api

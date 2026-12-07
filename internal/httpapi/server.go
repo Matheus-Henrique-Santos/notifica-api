@@ -9,11 +9,14 @@ import (
 	"errors"
 	"log/slog"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/Matheus-Henrique-Santos/notifica-api/internal/apikey"
 	"github.com/Matheus-Henrique-Santos/notifica-api/internal/clients"
 	"github.com/Matheus-Henrique-Santos/notifica-api/internal/messages"
+	"github.com/Matheus-Henrique-Santos/notifica-api/internal/optout"
+	"github.com/Matheus-Henrique-Santos/notifica-api/internal/recipients"
 	"github.com/Matheus-Henrique-Santos/notifica-api/internal/templates"
 )
 
@@ -29,6 +32,11 @@ type Store interface {
 	SaveTemplate(ctx context.Context, clientID string, t templates.Template) (saved templates.Template, created bool, err error)
 	LatestTemplate(ctx context.Context, clientID, name string) (templates.Template, error)
 	MessageByID(ctx context.Context, clientID, id string) (messages.Message, error)
+	UpsertRecipient(ctx context.Context, clientID string, r recipients.Recipient) (saved recipients.Recipient, created bool, err error)
+	Recipient(ctx context.Context, clientID, externalID string) (recipients.Recipient, error)
+	SetPreferences(ctx context.Context, clientID, externalID string, ch recipients.Channels, q *recipients.QuietHours) (recipients.Recipient, error)
+	DisableChannel(ctx context.Context, clientID, externalID, channel string) (recipients.Recipient, error)
+	ClientName(ctx context.Context, clientID string) (string, error)
 }
 
 // Enqueuer grava a mensagem e agenda o envio na mesma transação; com dedupe_key
@@ -49,6 +57,9 @@ type Deps struct {
 	DB    Pinger
 	Log   *slog.Logger
 	Now   func() time.Time // relógio (testes); padrão time.Now
+	// OptOut assina os links de descadastro; BaseURL é a URL pública do serviço.
+	OptOut  optout.Signer
+	BaseURL string
 }
 
 type server struct {
@@ -58,13 +69,16 @@ type server struct {
 	db      Pinger
 	log     *slog.Logger
 	now     func() time.Time
+	optout  optout.Signer
+	baseURL string
 }
 
 type ctxKey struct{}
 
 // New monta o handler com as rotas públicas e as autenticadas em /v1/.
 func New(d Deps) http.Handler {
-	s := &server{clients: d.Store, store: d.Store, queue: d.Queue, db: d.DB, log: d.Log, now: d.Now}
+	s := &server{clients: d.Store, store: d.Store, queue: d.Queue, db: d.DB, log: d.Log, now: d.Now,
+		optout: d.OptOut, baseURL: strings.TrimRight(d.BaseURL, "/")}
 	if s.now == nil {
 		s.now = time.Now
 	}
@@ -75,9 +89,15 @@ func New(d Deps) http.Handler {
 	v1.Handle("GET /v1/templates/{name}", RequireScope(clients.ScopeMessagesRead, http.HandlerFunc(s.getTemplate)))
 	v1.Handle("POST /v1/messages", RequireScope(clients.ScopeMessagesWrite, http.HandlerFunc(s.postMessage)))
 	v1.Handle("GET /v1/messages/{id}", RequireScope(clients.ScopeMessagesRead, http.HandlerFunc(s.getMessage)))
+	v1.Handle("PUT /v1/recipients/{external_id}", RequireScope(clients.ScopeMessagesWrite, http.HandlerFunc(s.putRecipient)))
+	v1.Handle("GET /v1/recipients/{external_id}", RequireScope(clients.ScopeMessagesRead, http.HandlerFunc(s.getRecipient)))
+	v1.Handle("POST /v1/recipients/{external_id}/preferences", RequireScope(clients.ScopeMessagesWrite, http.HandlerFunc(s.postPreferences)))
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /health", s.health)
+	// Descadastro: público (o token assinado é a autorização).
+	mux.HandleFunc("GET /v1/unsubscribe/{token}", s.unsubscribe)
+	mux.HandleFunc("POST /v1/unsubscribe/{token}", s.unsubscribe)
 	mux.Handle("/v1/", s.authenticate(v1))
 
 	return s.recoverer(s.accessLog(mux))

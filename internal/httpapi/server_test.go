@@ -16,6 +16,7 @@ import (
 	"github.com/Matheus-Henrique-Santos/notifica-api/internal/apikey"
 	"github.com/Matheus-Henrique-Santos/notifica-api/internal/clients"
 	"github.com/Matheus-Henrique-Santos/notifica-api/internal/messages"
+	"github.com/Matheus-Henrique-Santos/notifica-api/internal/recipients"
 	"github.com/Matheus-Henrique-Santos/notifica-api/internal/templates"
 )
 
@@ -24,7 +25,58 @@ type fakeStore struct {
 	err       error
 	templates map[string][]templates.Template // clientID/nome → versões
 	messages  map[string]messages.Message
+	dest      map[string]recipients.Recipient // clientID/external_id
 	seq       int
+}
+
+func (f *fakeStore) UpsertRecipient(_ context.Context, clientID string, r recipients.Recipient) (recipients.Recipient, bool, error) {
+	k := clientID + "/" + r.ExternalID
+	cur, ok := f.dest[k]
+	if !ok {
+		cur = recipients.Recipient{ExternalID: r.ExternalID, Channels: recipients.AllOn, CreatedAt: time.Now()}
+	}
+	cur.Email, cur.Phone, cur.Timezone, cur.UpdatedAt = r.Email, r.Phone, r.Timezone, time.Now()
+	f.dest[k] = cur
+	return cur, !ok, nil
+}
+
+func (f *fakeStore) Recipient(_ context.Context, clientID, externalID string) (recipients.Recipient, error) {
+	r, ok := f.dest[clientID+"/"+externalID]
+	if !ok {
+		return recipients.Recipient{}, recipients.ErrNotFound
+	}
+	return r, nil
+}
+
+func (f *fakeStore) SetPreferences(_ context.Context, clientID, externalID string, ch recipients.Channels, q *recipients.QuietHours) (recipients.Recipient, error) {
+	r, ok := f.dest[clientID+"/"+externalID]
+	if !ok {
+		return recipients.Recipient{}, recipients.ErrNotFound
+	}
+	r.Channels, r.Quiet = ch, q
+	f.dest[clientID+"/"+externalID] = r
+	return r, nil
+}
+
+func (f *fakeStore) DisableChannel(_ context.Context, clientID, externalID, channel string) (recipients.Recipient, error) {
+	r, ok := f.dest[clientID+"/"+externalID]
+	if !ok {
+		return recipients.Recipient{}, recipients.ErrNotFound
+	}
+	if channel == recipients.ChannelEmail {
+		r.Channels.Email = false
+	}
+	f.dest[clientID+"/"+externalID] = r
+	return r, nil
+}
+
+func (f *fakeStore) ClientName(_ context.Context, clientID string) (string, error) {
+	for _, c := range f.byHash {
+		if c.ID == clientID {
+			return c.Name, nil
+		}
+	}
+	return "", errors.New("não existe")
 }
 
 func (f *fakeStore) ClientByKeyHash(_ context.Context, hash []byte) (clients.Client, error) {
@@ -69,7 +121,6 @@ func (f *fakeStore) Enqueue(_ context.Context, m messages.Message) (messages.Mes
 	}
 	f.seq++
 	m.ID = fmt.Sprintf("00000000-0000-0000-0000-%012d", f.seq)
-	m.Status = messages.StatusQueued
 	m.CreatedAt = time.Now()
 	f.messages[m.ID] = m
 	return m, true, nil
@@ -102,6 +153,7 @@ func lojaPadrao() *fakeStore {
 		},
 		templates: map[string][]templates.Template{},
 		messages:  map[string]messages.Message{},
+		dest:      map[string]recipients.Recipient{},
 	}
 }
 

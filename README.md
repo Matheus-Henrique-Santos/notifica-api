@@ -23,7 +23,7 @@ Nasceu de uma necessidade repetida nos meus projetos: lembretes de agendamento d
 - [x] **A** — scaffold, CI, chave de API multi-cliente, migrations, Docker e scripts de desenvolvimento
 - [x] **B** — e-mail (SMTP; Mailpit no dev) e templates versionados por cliente (envio síncrono até a fase C)
 - [x] **C** — fila no PostgreSQL (River), tentativas com backoff, deduplicação por chave, agendamento (`send_at`)
-- [ ] **D** — preferências do destinatário, opt-out por link e horário de silêncio
+- [x] **D** — preferências do destinatário, opt-out por link e horário de silêncio
 - [ ] **E** — WhatsApp Cloud API e Web Push (VAPID)
 - [ ] **F** — webhooks de status assinados com HMAC-SHA256
 - [ ] **G** — OpenAPI 3.1, SDK TypeScript e pacote Laravel
@@ -39,7 +39,11 @@ Todas as rotas `/v1` exigem `Authorization: Bearer nt_…`. Cada cliente só enx
 | GET | `/v1/me` | qualquer | `200 {"id","name","scopes"}` — quem é o cliente da chave |
 | PUT | `/v1/templates/{nome}` | `messages:write` | `201` versão nova · `200` conteúdo igual ao da última (idempotente) · `422 invalid_template` |
 | GET | `/v1/templates/{nome}` | `messages:read` | `200` última versão · `404` |
-| POST | `/v1/messages` | `messages:write` | `202 {"id","status":"queued",…}` + `Location` · `200` + `Idempotent-Replayed: true` se a `dedupe_key` já foi usada · `422` (`unsupported_channel`, `invalid_recipient`, `unknown_template`, `missing_variable`, `invalid_send_at`, `invalid_dedupe_key`) |
+| POST | `/v1/messages` | `messages:write` | `202 {"id","status":"queued",…}` + `Location` · `200` + `Idempotent-Replayed: true` se a `dedupe_key` já foi usada · `200 suppressed` se o destinatário desligou o canal · `422` (`unsupported_channel`, `invalid_recipient`, `unknown_recipient`, `recipient_without_email`, `unknown_template`, `missing_variable`, `invalid_send_at`, `invalid_dedupe_key`) |
+| PUT | `/v1/recipients/{external_id}` | `messages:write` | `201` criado · `200` atualizado — `{"email","phone" (E.164),"timezone" (IANA, padrão America/Sao_Paulo)}` · `422 invalid_recipient` |
+| GET | `/v1/recipients/{external_id}` | `messages:read` | `200` contatos, `channels` e `quiet_hours` · `404` |
+| POST | `/v1/recipients/{external_id}/preferences` | `messages:write` | `200` — altera só o que vier: `{"channels":{"email":false},"quiet_hours":{"start":"22:00","end":"07:00"}}` (`null` desliga a janela) · `422 invalid_quiet_hours` |
+| GET/POST | `/v1/unsubscribe/{token}` | pública (token assinado) | GET mostra a confirmação; POST desliga o canal · `400` link adulterado |
 | GET | `/v1/messages/{id}` | `messages:read` | `200` com `status` (`queued`/`sent`/`failed`), `attempts`, `error` (último), `sendAt`, `sentAt` · `404` |
 
 Erros seguem a RFC 9457, sempre com `code`:
@@ -74,6 +78,24 @@ O e-mail aparece no Mailpit em http://localhost:8095. Mudar o conteúdo do templ
 curl http://localhost:8090/v1/messages -H "$H" -H 'content-type: application/json' -H 'Idempotency-Key: os-42-lembrete' \
   -d '{"channel":"email","to":"ana@exemplo.com","template":"lembrete-revisao","data":{"placa":"ABC1D23","nome":"Ana","hora":"09:00"},"send_at":"2026-12-24T09:00:00-03:00"}'
 ```
+
+### Destinatários, preferências e descadastro
+
+Cadastre o destinatário com o id que o seu sistema já usa e envie com `"recipient"` no lugar de `"to"`:
+
+```bash
+curl -X PUT http://localhost:8090/v1/recipients/cliente-42 -H "$H" -H 'content-type: application/json' \
+  -d '{"email":"ana@exemplo.com","phone":"+5511987654321","timezone":"America/Manaus"}'
+curl http://localhost:8090/v1/recipients/cliente-42/preferences -H "$H" -H 'content-type: application/json' \
+  -d '{"quiet_hours":{"start":"22:00","end":"07:00"}}'
+curl http://localhost:8090/v1/messages -H "$H" -H 'content-type: application/json' \
+  -d '{"channel":"email","recipient":"cliente-42","template":"lembrete-revisao","data":{"placa":"ABC1D23","nome":"Ana","hora":"09:00"}}'
+```
+
+- **Canal desligado** → a mensagem é registrada como `suppressed` (`200`) e nada é enviado.
+- **Horário de silêncio** (no fuso do destinatário; pode cruzar a meia-noite) → o envio é adiado para o fim da janela e `sendAt` mostra quando sai.
+- **Descadastro sem login**: com `recipient`, o template ganha a variável `{{.UnsubscribeURL}}` — link assinado com HMAC-SHA256 (`UNSUBSCRIBE_SECRET`, obrigatório em produção) que vale só para aquele destinatário e canal. Abrir o link mostra uma confirmação (antivírus que abrem links sozinhos não descadastram ninguém); o botão — ou um `POST` no mesmo link, como no List-Unsubscribe-Post — desliga o canal.
+- `PUBLIC_BASE_URL` define o endereço usado no link (padrão `http://localhost:8090`).
 
 ### Criar a chave de um sistema cliente
 
@@ -146,6 +168,8 @@ internal/config       # variáveis de ambiente (valida DEV_SEED x produção)
 internal/httpapi      # rotas, autenticação, problem+json
 internal/mailer       # montagem MIME e envio SMTP
 internal/messages     # mensagem e estados
+internal/optout       # token HMAC do link de descadastro
+internal/recipients   # destinatários, canais e horário de silêncio (fuso IANA)
 internal/queue        # River: job de envio, tentativas e backoff
 internal/store        # pgx + migrations goose embutidas
 internal/templates    # validação e renderização (texto e HTML com escape)

@@ -1,6 +1,7 @@
 package httpapi
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"io"
@@ -11,6 +12,8 @@ import (
 	"time"
 
 	"github.com/Matheus-Henrique-Santos/notifica-api/internal/messages"
+	"github.com/Matheus-Henrique-Santos/notifica-api/internal/optout"
+	"github.com/Matheus-Henrique-Santos/notifica-api/internal/recipients"
 	"github.com/Matheus-Henrique-Santos/notifica-api/internal/templates"
 )
 
@@ -20,14 +23,28 @@ var uuidRe = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[
 
 // decode lê JSON estrito (campo desconhecido é erro) com limite de tamanho.
 func decode(w http.ResponseWriter, r *http.Request, dst any) bool {
-	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxBody))
-	dec.DisallowUnknownFields()
-	if err := dec.Decode(dst); err != nil {
+	body, ok := readBody(w, r)
+	return ok && decodeBytes(w, body, dst)
+}
+
+func readBody(w http.ResponseWriter, r *http.Request) ([]byte, bool) {
+	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxBody))
+	if err != nil {
 		var tooBig *http.MaxBytesError
 		if errors.As(err, &tooBig) {
 			writeProblem(w, http.StatusRequestEntityTooLarge, "payload_too_large", "corpo acima de 256 KB")
-			return false
+			return nil, false
 		}
+		writeProblem(w, http.StatusBadRequest, "invalid_request", "falha ao ler o corpo")
+		return nil, false
+	}
+	return body, true
+}
+
+func decodeBytes(w http.ResponseWriter, body []byte, dst any) bool {
+	dec := json.NewDecoder(bytes.NewReader(body))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(dst); err != nil {
 		writeProblem(w, http.StatusBadRequest, "invalid_request", "JSON inválido: "+err.Error())
 		return false
 	}
@@ -97,10 +114,13 @@ func (s *server) getTemplate(w http.ResponseWriter, r *http.Request) {
 }
 
 type messageRequest struct {
-	Channel  string         `json:"channel"`
-	To       string         `json:"to"`
-	Template string         `json:"template"`
-	Data     map[string]any `json:"data"`
+	Channel string `json:"channel"`
+	To      string `json:"to"`
+	// Recipient é o external_id de um destinatário cadastrado (no lugar de to):
+	// respeita canais desligados, horário de silêncio e ganha {{.UnsubscribeURL}}.
+	Recipient string         `json:"recipient"`
+	Template  string         `json:"template"`
+	Data      map[string]any `json:"data"`
 	// Nomes em snake_case: contrato já usado pelos adaptadores dos sistemas clientes.
 	DedupeKey string     `json:"dedupe_key"`
 	SendAt    *time.Time `json:"send_at"`
@@ -110,6 +130,7 @@ type messageResponse struct {
 	ID              string     `json:"id"`
 	Channel         string     `json:"channel"`
 	To              string     `json:"to"`
+	Recipient       string     `json:"recipient,omitempty"`
 	Template        string     `json:"template"`
 	TemplateVersion int        `json:"templateVersion"`
 	Status          string     `json:"status"`
@@ -123,7 +144,7 @@ type messageResponse struct {
 
 func toMessageResponse(m messages.Message) messageResponse {
 	return messageResponse{
-		ID: m.ID, Channel: m.Channel, To: m.Recipient, Template: m.Template, TemplateVersion: m.TemplateVersion,
+		ID: m.ID, Channel: m.Channel, To: m.Recipient, Recipient: m.RecipientID, Template: m.Template, TemplateVersion: m.TemplateVersion,
 		Status: m.Status, Error: m.Error, DedupeKey: m.DedupeKey, SendAt: m.SendAt, Attempts: m.Attempts,
 		CreatedAt: m.CreatedAt, SentAt: m.SentAt,
 	}
@@ -149,10 +170,34 @@ func (s *server) postMessage(w http.ResponseWriter, r *http.Request) {
 		writeProblem(w, http.StatusUnprocessableEntity, "unsupported_channel", `canais aceitos: "email"`)
 		return
 	}
-	to, err := mail.ParseAddress(strings.TrimSpace(req.To))
-	if err != nil || strings.ContainsAny(to.Address, "\r\n") {
-		writeProblem(w, http.StatusUnprocessableEntity, "invalid_recipient", "e-mail do destinatário inválido")
+	var dest *recipients.Recipient
+	address := ""
+	switch {
+	case (req.To == "") == (req.Recipient == ""):
+		writeProblem(w, http.StatusUnprocessableEntity, "invalid_recipient", "informe to (e-mail) ou recipient (external_id cadastrado), um dos dois")
 		return
+	case req.Recipient != "":
+		rec, err := s.store.Recipient(r.Context(), c.ID, req.Recipient)
+		if errors.Is(err, recipients.ErrNotFound) {
+			writeProblem(w, http.StatusUnprocessableEntity, "unknown_recipient", "destinatário não cadastrado: "+req.Recipient)
+			return
+		}
+		if err != nil {
+			s.internal(w, "ler destinatário", err)
+			return
+		}
+		if rec.Email == "" {
+			writeProblem(w, http.StatusUnprocessableEntity, "recipient_without_email", "o destinatário não tem e-mail cadastrado")
+			return
+		}
+		dest, address = &rec, rec.Email
+	default:
+		to, err := mail.ParseAddress(strings.TrimSpace(req.To))
+		if err != nil || strings.ContainsAny(to.Address, "\r\n") {
+			writeProblem(w, http.StatusUnprocessableEntity, "invalid_recipient", "e-mail do destinatário inválido")
+			return
+		}
+		address = to.Address
 	}
 	if req.SendAt != nil {
 		now := s.now()
@@ -172,6 +217,16 @@ func (s *server) postMessage(w http.ResponseWriter, r *http.Request) {
 		s.internal(w, "ler template", err)
 		return
 	}
+	if dest != nil {
+		// Cópia: o link de descadastro vale só para este destinatário e canal.
+		data := make(map[string]any, len(req.Data)+1)
+		for k, v := range req.Data {
+			data[k] = v
+		}
+		data["UnsubscribeURL"] = s.baseURL + "/v1/unsubscribe/" +
+			s.optout.Token(optout.Target{ClientID: c.ID, ExternalID: dest.ExternalID, Channel: req.Channel})
+		req.Data = data
+	}
 	if _, err := templates.Render(t, req.Data); err != nil {
 		code := "render_error"
 		if errors.Is(err, templates.ErrMissingVariable) {
@@ -181,11 +236,28 @@ func (s *server) postMessage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	m, created, err := s.queue.Enqueue(r.Context(), messages.Message{
-		ClientID: c.ID, Channel: messages.ChannelEmail, Recipient: to.Address,
+	msg := messages.Message{
+		ClientID: c.ID, Channel: messages.ChannelEmail, Recipient: address,
 		Template: t.Name, TemplateVersion: t.Version, Data: req.Data,
-		DedupeKey: req.DedupeKey, SendAt: req.SendAt,
-	})
+		DedupeKey: req.DedupeKey, SendAt: req.SendAt, Status: messages.StatusQueued,
+	}
+	if dest != nil {
+		msg.RecipientID = dest.ExternalID
+		if !dest.Channels.Enabled(req.Channel) {
+			msg.Status, msg.SendAt = messages.StatusSuppressed, nil
+		} else if dest.Quiet != nil {
+			// Horário de silêncio no fuso do destinatário: adia para o fim da janela.
+			base := s.now()
+			if msg.SendAt != nil {
+				base = *msg.SendAt
+			}
+			if next := recipients.NextAllowed(base, dest.Location(), dest.Quiet); !next.Equal(base) {
+				utc := next.UTC()
+				msg.SendAt = &utc
+			}
+		}
+	}
+	m, created, err := s.queue.Enqueue(r.Context(), msg)
 	if err != nil {
 		s.internal(w, "enfileirar mensagem", err)
 		return
@@ -196,6 +268,10 @@ func (s *server) postMessage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.Header().Set("Location", "/v1/messages/"+m.ID)
+	if m.Status == messages.StatusSuppressed {
+		writeJSON(w, http.StatusOK, toMessageResponse(m)) // nada a enviar: canal desligado
+		return
+	}
 	writeJSON(w, http.StatusAccepted, toMessageResponse(m))
 }
 

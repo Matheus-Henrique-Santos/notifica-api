@@ -10,9 +10,13 @@ func env(m map[string]string) func(string) string {
 }
 
 func TestPadroes(t *testing.T) {
-	c, err := Load(env(map[string]string{"DATABASE_URL": "postgres://x"}))
+	segredo := strings.Repeat("s", 32)
+	c, err := Load(env(map[string]string{"DATABASE_URL": "postgres://x", "UNSUBSCRIBE_SECRET": segredo}))
 	if err != nil {
 		t.Fatal(err)
+	}
+	if c.PublicBaseURL != "http://localhost:8090" || c.UnsubscribeSecret != segredo {
+		t.Fatalf("links públicos: %+v", c)
 	}
 	if c.Port != 8090 || c.AppEnv != "production" || c.DevSeed || c.AutoMigrate || c.SMTPHost != "localhost" || c.SMTPPort != 1025 {
 		t.Fatalf("padrões inesperados: %+v", c)
@@ -51,5 +55,21 @@ func TestErros(t *testing.T) {
 		if _, err := Load(env(m)); err == nil {
 			t.Errorf("esperava erro para %v", m)
 		}
+	}
+}
+
+func TestSegredoDoDescadastro(t *testing.T) {
+	// Em production é obrigatório (e longo); fora dela há um padrão de desenvolvimento.
+	for _, v := range []string{"", "curto"} {
+		if _, err := Load(env(map[string]string{"DATABASE_URL": "postgres://x", "UNSUBSCRIBE_SECRET": v})); err == nil || !strings.Contains(err.Error(), "UNSUBSCRIBE_SECRET") {
+			t.Fatalf("segredo %q aceito em production: %v", v, err)
+		}
+	}
+	c, err := Load(env(map[string]string{"DATABASE_URL": "postgres://x", "APP_ENV": "local"}))
+	if err != nil || len(c.UnsubscribeSecret) < 32 {
+		t.Fatalf("padrão local: %v", err)
+	}
+	if _, err := Load(env(map[string]string{"DATABASE_URL": "postgres://x", "APP_ENV": "local", "PUBLIC_BASE_URL": "notifica.exemplo.com"})); err == nil {
+		t.Fatal("aceitou PUBLIC_BASE_URL sem esquema")
 	}
 }

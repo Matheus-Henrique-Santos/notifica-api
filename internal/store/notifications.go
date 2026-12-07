@@ -69,12 +69,12 @@ func latestTemplate(ctx context.Context, q querier, clientID, name string) (temp
 }
 
 const messageColumns = `id::text, client_id::text, channel, recipient, template_name, template_version, data,
-	status, error, coalesce(dedupe_key, ''), send_at, attempts, created_at, sent_at`
+	status, error, coalesce(dedupe_key, ''), send_at, attempts, coalesce(recipient_external_id, ''), created_at, sent_at`
 
 func scanMessage(row pgx.Row) (messages.Message, error) {
 	var m messages.Message
 	err := row.Scan(&m.ID, &m.ClientID, &m.Channel, &m.Recipient, &m.Template, &m.TemplateVersion,
-		&m.Data, &m.Status, &m.Error, &m.DedupeKey, &m.SendAt, &m.Attempts, &m.CreatedAt, &m.SentAt)
+		&m.Data, &m.Status, &m.Error, &m.DedupeKey, &m.SendAt, &m.Attempts, &m.RecipientID, &m.CreatedAt, &m.SentAt)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return messages.Message{}, messages.ErrNotFound
 	}
@@ -84,7 +84,8 @@ func scanMessage(row pgx.Row) (messages.Message, error) {
 // EnqueueFunc agenda o envio dentro da transação que grava a mensagem.
 type EnqueueFunc func(ctx context.Context, tx pgx.Tx, m messages.Message) error
 
-// InsertMessage grava a mensagem (status queued) e chama enqueue na MESMA
+// InsertMessage grava a mensagem (status queued, ou suppressed quando o
+// destinatário desligou o canal — aí sem job) e chama enqueue na MESMA
 // transação: ou nascem os dois, ou nenhum. Com DedupeKey já usada pelo cliente,
 // devolve a mensagem existente com created=false e não agenda nada (também sob
 // concorrência: o índice único parcial decide quem ganha).
@@ -92,16 +93,21 @@ func (s *Store) InsertMessage(ctx context.Context, m messages.Message, enqueue E
 	if m.Data == nil {
 		m.Data = map[string]any{}
 	}
+	if m.Status == "" {
+		m.Status = messages.StatusQueued
+	}
 	var out messages.Message
 	created := false
 	err := pgx.BeginFunc(ctx, s.Pool, func(tx pgx.Tx) error {
 		var err error
 		out, err = scanMessage(tx.QueryRow(ctx,
-			`INSERT INTO messages (client_id, channel, recipient, template_name, template_version, data, status, dedupe_key, send_at)
-			 VALUES ($1, $2, $3, $4, $5, $6, 'queued', NULLIF($7, ''), $8)
+			`INSERT INTO messages (client_id, channel, recipient, template_name, template_version, data, status,
+			                       dedupe_key, send_at, recipient_external_id)
+			 VALUES ($1, $2, $3, $4, $5, $6, $7, NULLIF($8, ''), $9, NULLIF($10, ''))
 			 ON CONFLICT (client_id, dedupe_key) WHERE dedupe_key IS NOT NULL DO NOTHING
 			 RETURNING `+messageColumns,
-			m.ClientID, m.Channel, m.Recipient, m.Template, m.TemplateVersion, m.Data, m.DedupeKey, m.SendAt,
+			m.ClientID, m.Channel, m.Recipient, m.Template, m.TemplateVersion, m.Data, m.Status,
+			m.DedupeKey, m.SendAt, m.RecipientID,
 		))
 		if errors.Is(err, messages.ErrNotFound) {
 			out, err = scanMessage(tx.QueryRow(ctx,
@@ -112,6 +118,9 @@ func (s *Store) InsertMessage(ctx context.Context, m messages.Message, enqueue E
 			return err
 		}
 		created = true
+		if out.Status != messages.StatusQueued {
+			return nil
+		}
 		return enqueue(ctx, tx, out)
 	})
 	if err != nil {
