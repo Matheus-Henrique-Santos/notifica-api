@@ -218,7 +218,7 @@ func TestIntegracao(t *testing.T) {
 		if err != nil || r.Channels.Email || r.Quiet == nil {
 			t.Fatalf("descadastro: %+v %v", r, err)
 		}
-		if _, err := s.SaveTemplate(ctx, a.ID, templates.Template{Name: "t", Subject: "s", Text: "x"}); err != nil {
+		if _, _, err := s.SaveTemplate(ctx, a.ID, templates.Template{Name: "t", Subject: "s", Text: "x"}); err != nil {
 			t.Fatal(err)
 		}
 		chamou := false
