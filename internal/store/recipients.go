@@ -58,18 +58,24 @@ func (s *Store) Recipient(ctx context.Context, clientID, externalID string) (rec
 		`SELECT `+recipientColumns+` FROM recipients WHERE client_id = $1 AND external_id = $2`, clientID, externalID))
 }
 
-// SetPreferences grava canais e janela de silêncio (nil = sem silêncio).
-func (s *Store) SetPreferences(ctx context.Context, clientID, externalID string, ch recipients.Channels, q *recipients.QuietHours) (recipients.Recipient, error) {
+// UpdatePreferences aplica só os campos presentes no patch, num único UPDATE: um descadastro
+// que chega ao mesmo tempo (DisableChannel) não é desfeito por quem alterou outro campo.
+func (s *Store) UpdatePreferences(ctx context.Context, clientID, externalID string, p recipients.PreferencesPatch) (recipients.Recipient, error) {
 	var qs, qe *int16
-	if q != nil {
-		a, b := int16(q.Start), int16(q.End)
+	if p.Quiet != nil {
+		a, b := int16(p.Quiet.Start), int16(p.Quiet.End)
 		qs, qe = &a, &b
 	}
 	return scanRecipient(s.Pool.QueryRow(ctx,
-		`UPDATE recipients SET email_enabled = $3, whatsapp_enabled = $4, push_enabled = $5,
-		        quiet_start = $6, quiet_end = $7, updated_at = now()
+		`UPDATE recipients SET
+		        email_enabled    = COALESCE($3::boolean, email_enabled),
+		        whatsapp_enabled = COALESCE($4::boolean, whatsapp_enabled),
+		        push_enabled     = COALESCE($5::boolean, push_enabled),
+		        quiet_start = CASE WHEN $6::boolean THEN $7::smallint ELSE quiet_start END,
+		        quiet_end   = CASE WHEN $6::boolean THEN $8::smallint ELSE quiet_end END,
+		        updated_at = now()
 		 WHERE client_id = $1 AND external_id = $2 RETURNING `+recipientColumns,
-		clientID, externalID, ch.Email, ch.WhatsApp, ch.Push, qs, qe))
+		clientID, externalID, p.Email, p.WhatsApp, p.Push, p.SetQuiet, qs, qe))
 }
 
 // DisableChannel desliga um canal (link de descadastro). Idempotente.

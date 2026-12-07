@@ -204,9 +204,26 @@ func TestIntegracao(t *testing.T) {
 			t.Fatalf("2º upsert criou de novo: %v %v", criou, err)
 		}
 		q := &recipients.QuietHours{Start: 22 * 60, End: 7 * 60}
-		r, err = s.SetPreferences(ctx, a.ID, "c-42", recipients.Channels{Email: true, WhatsApp: false, Push: true}, q)
-		if err != nil || r.Email != "nova@exemplo.com" || r.Channels.WhatsApp || r.Quiet == nil || *r.Quiet != *q {
+		nao := false
+		r, err = s.UpdatePreferences(ctx, a.ID, "c-42", recipients.PreferencesPatch{WhatsApp: &nao, SetQuiet: true, Quiet: q})
+		if err != nil || r.Email != "nova@exemplo.com" || !r.Channels.Email || r.Channels.WhatsApp || !r.Channels.Push || r.Quiet == nil || *r.Quiet != *q {
 			t.Fatalf("preferências: %+v %v", r, err)
+		}
+		// Patch sem quiet_hours mantém a janela; campo ausente não reescreve o que outro pedido mudou.
+		if _, err := s.DisableChannel(ctx, a.ID, "c-42", "push"); err != nil {
+			t.Fatal(err)
+		}
+		sim := true
+		r, err = s.UpdatePreferences(ctx, a.ID, "c-42", recipients.PreferencesPatch{WhatsApp: &sim})
+		if err != nil || r.Channels.Push || !r.Channels.WhatsApp || r.Quiet == nil {
+			t.Fatalf("patch parcial desfez o descadastro ou a janela: %+v %v", r, err)
+		}
+		if _, err := s.UpdatePreferences(ctx, b.ID, "c-42", recipients.PreferencesPatch{Email: &sim}); !errors.Is(err, recipients.ErrNotFound) {
+			t.Fatalf("cliente E alterou destinatário de D: %v", err)
+		}
+		r, err = s.UpdatePreferences(ctx, a.ID, "c-42", recipients.PreferencesPatch{WhatsApp: &nao})
+		if err != nil {
+			t.Fatal(err)
 		}
 		if _, err := s.Recipient(ctx, b.ID, "c-42"); !errors.Is(err, recipients.ErrNotFound) {
 			t.Fatalf("cliente E leu destinatário de D: %v", err)

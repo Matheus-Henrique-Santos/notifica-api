@@ -34,7 +34,7 @@ type Store interface {
 	MessageByID(ctx context.Context, clientID, id string) (messages.Message, error)
 	UpsertRecipient(ctx context.Context, clientID string, r recipients.Recipient) (saved recipients.Recipient, created bool, err error)
 	Recipient(ctx context.Context, clientID, externalID string) (recipients.Recipient, error)
-	SetPreferences(ctx context.Context, clientID, externalID string, ch recipients.Channels, q *recipients.QuietHours) (recipients.Recipient, error)
+	UpdatePreferences(ctx context.Context, clientID, externalID string, p recipients.PreferencesPatch) (recipients.Recipient, error)
 	DisableChannel(ctx context.Context, clientID, externalID, channel string) (recipients.Recipient, error)
 	ClientName(ctx context.Context, clientID string) (string, error)
 }

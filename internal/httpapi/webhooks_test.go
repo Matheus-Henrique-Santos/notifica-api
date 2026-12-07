@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
@@ -209,5 +210,14 @@ func TestCallbackDaMeta(t *testing.T) {
 	}
 	if len(fw.applied) != 2 || fw.applied[0].Status != "delivered" {
 		t.Fatalf("aplicados: %+v", fw.applied)
+	}
+
+	// wamid desconhecido e recente: o envio pode ainda não ter gravado o wamid → 503 para a Meta reenviar.
+	recente := fmt.Sprintf(`{"object":"whatsapp_business_account","entry":[{"changes":[{"field":"messages","value":{"statuses":[`+
+		`{"id":"wamid.CONHECIDO","status":"read","timestamp":"%d"},{"id":"wamid.AINDA_NAO","status":"delivered","timestamp":"%d"}]}}]}]}`,
+		time.Now().Unix(), time.Now().Unix())
+	rec = send(h, "POST", "/v1/whatsapp/webhook", recente, map[string]string{"X-Hub-Signature-256": assinarMeta(recente)})
+	if rec.Code != 503 || rec.Header().Get("Retry-After") == "" || decodeProblem(t, rec).Code != "message_not_recorded_yet" {
+		t.Fatalf("wamid recente desconhecido = %d %s", rec.Code, rec.Body)
 	}
 }

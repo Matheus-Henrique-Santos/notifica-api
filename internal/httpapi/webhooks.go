@@ -204,9 +204,15 @@ func (s *server) metaVerify(w http.ResponseWriter, r *http.Request) {
 	_, _ = io.WriteString(w, q.Get("hub.challenge"))
 }
 
+// unknownStatusRetryWindow: um status de wamid ainda desconhecido com menos que
+// isso de idade pode ter chegado antes do COMMIT que grava o wamid (o envio
+// acabou de voltar da Meta); responde 503 para a Meta reenviar em seguida.
+const unknownStatusRetryWindow = 10 * time.Minute
+
 // metaStatuses recebe as confirmações (entregue, lida, falhou) da Meta. A
-// assinatura X-Hub-Signature-256 é a autenticação; wamid desconhecido é
-// ignorado com 200 (para a Meta não reenviar), erro de banco devolve 500 (ela reenvia).
+// assinatura X-Hub-Signature-256 é a autenticação; wamid desconhecido e antigo
+// é ignorado com 200 (para a Meta não reenviar); desconhecido e recente, ou erro
+// de banco, devolve 5xx (ela reenvia; reaplicar um status é inofensivo).
 func (s *server) metaStatuses(w http.ResponseWriter, r *http.Request) {
 	body, ok := readBody(w, r)
 	if !ok {
@@ -221,16 +227,25 @@ func (s *server) metaStatuses(w http.ResponseWriter, r *http.Request) {
 		writeProblem(w, http.StatusBadRequest, "invalid_request", err.Error())
 		return
 	}
-	applied := 0
+	applied, early := 0, 0
 	for _, u := range updates {
 		found, err := s.webhooks.Meta.ApplyProviderStatus(r.Context(), u)
 		if err != nil {
 			s.internalError(w, "aplicar status da Meta", err)
 			return
 		}
-		if found {
+		switch {
+		case found:
 			applied++
+		case s.now().Sub(u.At) < unknownStatusRetryWindow:
+			early++
 		}
+	}
+	if early > 0 {
+		s.log.Warn("status da Meta para wamid ainda não gravado; pedindo reenvio", "unknown_recent", early)
+		w.Header().Set("Retry-After", "5")
+		writeProblem(w, http.StatusServiceUnavailable, "message_not_recorded_yet", "mensagem ainda não registrada; reenvie em instantes")
+		return
 	}
 	writeJSON(w, http.StatusOK, map[string]int{"received": len(updates), "matched": applied})
 }

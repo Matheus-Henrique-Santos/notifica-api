@@ -48,12 +48,19 @@ func (f *fakeStore) Recipient(_ context.Context, clientID, externalID string) (r
 	return r, nil
 }
 
-func (f *fakeStore) SetPreferences(_ context.Context, clientID, externalID string, ch recipients.Channels, q *recipients.QuietHours) (recipients.Recipient, error) {
+func (f *fakeStore) UpdatePreferences(_ context.Context, clientID, externalID string, p recipients.PreferencesPatch) (recipients.Recipient, error) {
 	r, ok := f.dest[clientID+"/"+externalID]
 	if !ok {
 		return recipients.Recipient{}, recipients.ErrNotFound
 	}
-	r.Channels, r.Quiet = ch, q
+	for dst, src := range map[*bool]*bool{&r.Channels.Email: p.Email, &r.Channels.WhatsApp: p.WhatsApp, &r.Channels.Push: p.Push} {
+		if src != nil {
+			*dst = *src
+		}
+	}
+	if p.SetQuiet {
+		r.Quiet = p.Quiet
+	}
 	f.dest[clientID+"/"+externalID] = r
 	return r, nil
 }

@@ -1257,6 +1257,16 @@
           },
           "500": {
             "$ref": "#/components/responses/InternalError"
+          },
+          "503": {
+            "description": "Status de um wamid ainda não gravado e com menos de 10 minutos (`message_not_recorded_yet`, com `Retry-After`): a Meta reenvia em seguida.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
           }
         }
       }

@@ -43,6 +43,14 @@ type Recipient struct {
 }
 
 // Channels diz quais canais o destinatário aceita.
+// PreferencesPatch é uma alteração parcial de preferências: campo nil fica como está no banco.
+// SetQuiet com Quiet nil desliga a janela de silêncio.
+type PreferencesPatch struct {
+	Email, WhatsApp, Push *bool
+	SetQuiet              bool
+	Quiet                 *QuietHours
+}
+
 type Channels struct {
 	Email    bool `json:"email"`
 	WhatsApp bool `json:"whatsapp"`

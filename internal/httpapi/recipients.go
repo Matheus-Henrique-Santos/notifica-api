@@ -101,26 +101,11 @@ func (s *server) postPreferences(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	_, req.quietSet = raw["quiet_hours"]
-	cur, err := s.store.Recipient(r.Context(), c.ID, r.PathValue("external_id"))
-	if errors.Is(err, recipients.ErrNotFound) {
-		writeProblem(w, http.StatusNotFound, "not_found", "destinatário não encontrado (crie com PUT /v1/recipients/{external_id})")
-		return
-	}
-	if err != nil {
-		s.internal(w, "ler destinatário", err)
-		return
-	}
-	ch := cur.Channels
+	patch := recipients.PreferencesPatch{SetQuiet: req.quietSet}
 	if req.Channels != nil {
-		for dst, src := range map[*bool]*bool{&ch.Email: req.Channels.Email, &ch.WhatsApp: req.Channels.WhatsApp, &ch.Push: req.Channels.Push} {
-			if src != nil {
-				*dst = *src
-			}
-		}
+		patch.Email, patch.WhatsApp, patch.Push = req.Channels.Email, req.Channels.WhatsApp, req.Channels.Push
 	}
-	quiet := cur.Quiet
 	if req.quietSet {
-		quiet = nil
 		if req.QuietHours != nil {
 			start, err1 := recipients.ParseClock(req.QuietHours.Start)
 			end, err2 := recipients.ParseClock(req.QuietHours.End)
@@ -128,10 +113,14 @@ func (s *server) postPreferences(w http.ResponseWriter, r *http.Request) {
 				writeProblem(w, http.StatusUnprocessableEntity, "invalid_quiet_hours", "quiet_hours.start e .end em HH:MM, ex.: {\"start\":\"22:00\",\"end\":\"07:00\"}")
 				return
 			}
-			quiet = &recipients.QuietHours{Start: start, End: end}
+			patch.Quiet = &recipients.QuietHours{Start: start, End: end}
 		}
 	}
-	saved, err := s.store.SetPreferences(r.Context(), c.ID, cur.ExternalID, ch, quiet)
+	saved, err := s.store.UpdatePreferences(r.Context(), c.ID, r.PathValue("external_id"), patch)
+	if errors.Is(err, recipients.ErrNotFound) {
+		writeProblem(w, http.StatusNotFound, "not_found", "destinatário não encontrado (crie com PUT /v1/recipients/{external_id})")
+		return
+	}
 	if err != nil {
 		s.internal(w, "salvar preferências", err)
 		return
