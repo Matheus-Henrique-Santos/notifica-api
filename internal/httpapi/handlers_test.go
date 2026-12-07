@@ -216,6 +216,25 @@ func TestDeduplicacao(t *testing.T) {
 	if n := len(a.st.messages); n != 3 {
 		t.Fatalf("mensagens gravadas = %d, esperado 3", n)
 	}
+
+	// Mesma chave com outro conteúdo não é retentativa: 422, e nada é gravado.
+	for _, outro := range []string{
+		`{"channel":"email","to":"bia@exemplo.com","template":"lembrete","data":{"placa":"X","nome":"Ana"},"dedupe_key":"os-42-lembrete"}`,
+		`{"channel":"email","to":"ana@exemplo.com","template":"lembrete","data":{"placa":"Y","nome":"Ana"},"dedupe_key":"os-42-lembrete"}`,
+	} {
+		rec := a.req("POST", "/v1/messages", chaveTorque, outro)
+		if rec.Code != http.StatusUnprocessableEntity || decodeProblem(t, rec).Code != "idempotency_key_reused" {
+			t.Fatalf("chave reaproveitada: %d %s", rec.Code, rec.Body)
+		}
+	}
+	// Mesmos dados em outra ordem de chaves seguem sendo o mesmo pedido.
+	reordenado := `{"dedupe_key":"os-42-lembrete","data":{"nome":"Ana","placa":"X"},"template":"lembrete","to":"ana@exemplo.com","channel":"email"}`
+	if rec := a.req("POST", "/v1/messages", chaveTorque, reordenado); rec.Code != 200 {
+		t.Fatalf("mesmo pedido reordenado: %d", rec.Code)
+	}
+	if n := len(a.st.messages); n != 3 {
+		t.Fatalf("mensagens gravadas = %d, esperado 3", n)
+	}
 }
 
 func TestCorpoGrandeDemais(t *testing.T) {

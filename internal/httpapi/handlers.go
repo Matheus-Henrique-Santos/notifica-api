@@ -300,6 +300,11 @@ func (s *server) postMessage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !created {
+		if !samePedido(m, msg) {
+			writeProblem(w, http.StatusUnprocessableEntity, "idempotency_key_reused",
+				"esta dedupe_key (ou Idempotency-Key) já foi usada num pedido com outro canal, destinatário, template ou dados")
+			return
+		}
 		w.Header().Set("Idempotent-Replayed", "true")
 		writeJSON(w, http.StatusOK, toMessageResponse(m))
 		return
@@ -334,4 +339,33 @@ func (s *server) getMessage(w http.ResponseWriter, r *http.Request) {
 func (s *server) internal(w http.ResponseWriter, what string, err error) {
 	s.log.Error(what, "err", err)
 	writeProblem(w, http.StatusInternalServerError, "internal_error", "")
+}
+
+// samePedido diz se a repetição de uma dedupe_key é o MESMO pedido (retentativa
+// do cliente) e não um pedido novo reaproveitando a chave por engano — nesse caso
+// devolver a mensagem antiga esconderia que a nova nunca foi enviada. A versão do
+// template não entra: ela pode ter mudado entre a tentativa original e a repetição.
+func samePedido(original, repetido messages.Message) bool {
+	if original.Channel != repetido.Channel || original.Template != repetido.Template {
+		return false
+	}
+	if original.RecipientID != "" || repetido.RecipientID != "" {
+		if original.RecipientID != repetido.RecipientID {
+			return false
+		}
+	} else if original.Recipient != repetido.Recipient {
+		return false
+	}
+	a, errA := json.Marshal(original.Data)
+	b, errB := json.Marshal(repetido.Data)
+	if errA != nil || errB != nil {
+		return false
+	}
+	if string(a) == "null" {
+		a = []byte("{}")
+	}
+	if string(b) == "null" {
+		b = []byte("{}")
+	}
+	return bytes.Equal(a, b)
 }
