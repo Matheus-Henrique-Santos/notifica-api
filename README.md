@@ -199,7 +199,7 @@ No PowerShell use `Invoke-RestMethod` (no Windows PowerShell 5.1 `curl` é apeli
 ```powershell
 $H = @{ Authorization = 'Bearer nt_dev_matheus_123' }
 $api = 'http://localhost:8090'
-function Json($obj) { [Text.Encoding]::UTF8.GetBytes(($obj | ConvertTo-Json -Depth 6)) }  # UTF-8: acentos chegam certos
+function Json($obj) { ,[Text.Encoding]::UTF8.GetBytes(($obj | ConvertTo-Json -Depth 6)) }  # byte[] UTF-8 (a vírgula evita o desmonte do array)
 
 Invoke-RestMethod -Method Put "$api/v1/templates/lembrete" -Headers $H -ContentType 'application/json' `
   -Body (Json @{ subject = 'Revisão do {{.placa}} amanhã'; text = 'Olá, {{.nome}}! Sair: {{.UnsubscribeURL}}' })
