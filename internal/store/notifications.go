@@ -68,46 +68,92 @@ func latestTemplate(ctx context.Context, q querier, clientID, name string) (temp
 	return t, nil
 }
 
-const messageColumns = `id::text, client_id::text, channel, recipient, template_name, template_version, data, status, error, created_at, sent_at`
+const messageColumns = `id::text, client_id::text, channel, recipient, template_name, template_version, data,
+	status, error, coalesce(dedupe_key, ''), send_at, attempts, created_at, sent_at`
 
 func scanMessage(row pgx.Row) (messages.Message, error) {
 	var m messages.Message
 	err := row.Scan(&m.ID, &m.ClientID, &m.Channel, &m.Recipient, &m.Template, &m.TemplateVersion,
-		&m.Data, &m.Status, &m.Error, &m.CreatedAt, &m.SentAt)
+		&m.Data, &m.Status, &m.Error, &m.DedupeKey, &m.SendAt, &m.Attempts, &m.CreatedAt, &m.SentAt)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return messages.Message{}, messages.ErrNotFound
 	}
 	return m, err
 }
 
-// CreateMessage grava o pedido (status queued).
-func (s *Store) CreateMessage(ctx context.Context, m messages.Message) (messages.Message, error) {
+// EnqueueFunc agenda o envio dentro da transação que grava a mensagem.
+type EnqueueFunc func(ctx context.Context, tx pgx.Tx, m messages.Message) error
+
+// InsertMessage grava a mensagem (status queued) e chama enqueue na MESMA
+// transação: ou nascem os dois, ou nenhum. Com DedupeKey já usada pelo cliente,
+// devolve a mensagem existente com created=false e não agenda nada (também sob
+// concorrência: o índice único parcial decide quem ganha).
+func (s *Store) InsertMessage(ctx context.Context, m messages.Message, enqueue EnqueueFunc) (messages.Message, bool, error) {
 	if m.Data == nil {
 		m.Data = map[string]any{}
 	}
-	out, err := scanMessage(s.Pool.QueryRow(ctx,
-		`INSERT INTO messages (client_id, channel, recipient, template_name, template_version, data, status)
-		 VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING `+messageColumns,
-		m.ClientID, m.Channel, m.Recipient, m.Template, m.TemplateVersion, m.Data, m.Status,
-	))
+	var out messages.Message
+	created := false
+	err := pgx.BeginFunc(ctx, s.Pool, func(tx pgx.Tx) error {
+		var err error
+		out, err = scanMessage(tx.QueryRow(ctx,
+			`INSERT INTO messages (client_id, channel, recipient, template_name, template_version, data, status, dedupe_key, send_at)
+			 VALUES ($1, $2, $3, $4, $5, $6, 'queued', NULLIF($7, ''), $8)
+			 ON CONFLICT (client_id, dedupe_key) WHERE dedupe_key IS NOT NULL DO NOTHING
+			 RETURNING `+messageColumns,
+			m.ClientID, m.Channel, m.Recipient, m.Template, m.TemplateVersion, m.Data, m.DedupeKey, m.SendAt,
+		))
+		if errors.Is(err, messages.ErrNotFound) {
+			out, err = scanMessage(tx.QueryRow(ctx,
+				`SELECT `+messageColumns+` FROM messages WHERE client_id = $1 AND dedupe_key = $2`, m.ClientID, m.DedupeKey))
+			return err
+		}
+		if err != nil {
+			return err
+		}
+		created = true
+		return enqueue(ctx, tx, out)
+	})
 	if err != nil {
-		return messages.Message{}, fmt.Errorf("store: gravar mensagem: %w", err)
+		return messages.Message{}, false, fmt.Errorf("store: gravar mensagem: %w", err)
 	}
-	return out, nil
+	return out, created, nil
 }
 
-// FinishMessage registra o resultado do envio.
-func (s *Store) FinishMessage(ctx context.Context, clientID, id, status, errText string) (messages.Message, error) {
-	m, err := scanMessage(s.Pool.QueryRow(ctx,
-		`UPDATE messages SET status = $3, error = $4,
-		        sent_at = CASE WHEN $3 = 'sent' THEN now() END
-		 WHERE id = $1 AND client_id = $2 RETURNING `+messageColumns,
-		id, clientID, status, errText,
-	))
-	if err != nil && !errors.Is(err, messages.ErrNotFound) {
-		return messages.Message{}, fmt.Errorf("store: atualizar mensagem: %w", err)
+// Delivery traz a mensagem e a versão do template gravada nela (usado pelo worker).
+func (s *Store) Delivery(ctx context.Context, id string) (messages.Message, templates.Template, error) {
+	var t templates.Template
+	var m messages.Message
+	err := s.Pool.QueryRow(ctx,
+		`SELECT m.id::text, m.client_id::text, m.channel, m.recipient, m.data, m.status,
+		        t.name, t.version, t.subject, t.body_text, t.body_html
+		 FROM messages m JOIN templates t
+		   ON t.client_id = m.client_id AND t.name = m.template_name AND t.version = m.template_version
+		 WHERE m.id = $1`, id,
+	).Scan(&m.ID, &m.ClientID, &m.Channel, &m.Recipient, &m.Data, &m.Status,
+		&t.Name, &t.Version, &t.Subject, &t.Text, &t.HTML)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return messages.Message{}, templates.Template{}, messages.ErrNotFound
 	}
-	return m, err
+	if err != nil {
+		return messages.Message{}, templates.Template{}, fmt.Errorf("store: ler entrega: %w", err)
+	}
+	m.Template, m.TemplateVersion = t.Name, t.Version
+	return m, t, nil
+}
+
+// RecordAttempt registra uma tentativa de envio. status queued = vai tentar de
+// novo; sent e failed são finais (uma mensagem final não volta a mudar).
+func (s *Store) RecordAttempt(ctx context.Context, id, status, errText string, attempt int) error {
+	_, err := s.Pool.Exec(ctx,
+		`UPDATE messages SET status = $2, error = $3, attempts = GREATEST(attempts, $4), updated_at = now(),
+		        sent_at = CASE WHEN $2 = 'sent' THEN now() END
+		 WHERE id = $1 AND status = 'queued'`,
+		id, status, errText, attempt)
+	if err != nil {
+		return fmt.Errorf("store: registrar tentativa: %w", err)
+	}
+	return nil
 }
 
 // MessageByID devolve a mensagem se ela for do cliente.

@@ -13,7 +13,6 @@ import (
 
 	"github.com/Matheus-Henrique-Santos/notifica-api/internal/apikey"
 	"github.com/Matheus-Henrique-Santos/notifica-api/internal/clients"
-	"github.com/Matheus-Henrique-Santos/notifica-api/internal/mailer"
 	"github.com/Matheus-Henrique-Santos/notifica-api/internal/messages"
 	"github.com/Matheus-Henrique-Santos/notifica-api/internal/templates"
 )
@@ -29,9 +28,13 @@ type Store interface {
 	ClientStore
 	SaveTemplate(ctx context.Context, clientID string, t templates.Template) (saved templates.Template, created bool, err error)
 	LatestTemplate(ctx context.Context, clientID, name string) (templates.Template, error)
-	CreateMessage(ctx context.Context, m messages.Message) (messages.Message, error)
-	FinishMessage(ctx context.Context, clientID, id, status, errText string) (messages.Message, error)
 	MessageByID(ctx context.Context, clientID, id string) (messages.Message, error)
+}
+
+// Enqueuer grava a mensagem e agenda o envio na mesma transação; com dedupe_key
+// repetida devolve a mensagem original e created=false.
+type Enqueuer interface {
+	Enqueue(ctx context.Context, m messages.Message) (saved messages.Message, created bool, err error)
 }
 
 // Pinger confere se o banco responde (usado no /health).
@@ -42,26 +45,29 @@ type Pinger interface {
 // Deps são as dependências do handler.
 type Deps struct {
 	Store Store
+	Queue Enqueuer
 	DB    Pinger
-	Mail  mailer.Sender
-	From  string
 	Log   *slog.Logger
+	Now   func() time.Time // relógio (testes); padrão time.Now
 }
 
 type server struct {
 	clients ClientStore
 	store   Store
+	queue   Enqueuer
 	db      Pinger
-	mail    mailer.Sender
-	from    string
 	log     *slog.Logger
+	now     func() time.Time
 }
 
 type ctxKey struct{}
 
 // New monta o handler com as rotas públicas e as autenticadas em /v1/.
 func New(d Deps) http.Handler {
-	s := &server{clients: d.Store, store: d.Store, db: d.DB, mail: d.Mail, from: d.From, log: d.Log}
+	s := &server{clients: d.Store, store: d.Store, queue: d.Queue, db: d.DB, log: d.Log, now: d.Now}
+	if s.now == nil {
+		s.now = time.Now
+	}
 
 	v1 := http.NewServeMux()
 	v1.HandleFunc("GET /v1/me", s.me)

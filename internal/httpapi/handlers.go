@@ -1,7 +1,6 @@
 package httpapi
 
 import (
-	"context"
 	"encoding/json"
 	"errors"
 	"io"
@@ -11,7 +10,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/Matheus-Henrique-Santos/notifica-api/internal/mailer"
 	"github.com/Matheus-Henrique-Santos/notifica-api/internal/messages"
 	"github.com/Matheus-Henrique-Santos/notifica-api/internal/templates"
 )
@@ -103,6 +101,9 @@ type messageRequest struct {
 	To       string         `json:"to"`
 	Template string         `json:"template"`
 	Data     map[string]any `json:"data"`
+	// Nomes em snake_case: contrato já usado pelos adaptadores dos sistemas clientes.
+	DedupeKey string     `json:"dedupe_key"`
+	SendAt    *time.Time `json:"send_at"`
 }
 
 type messageResponse struct {
@@ -113,6 +114,9 @@ type messageResponse struct {
 	TemplateVersion int        `json:"templateVersion"`
 	Status          string     `json:"status"`
 	Error           string     `json:"error,omitempty"`
+	DedupeKey       string     `json:"dedupeKey,omitempty"`
+	SendAt          *time.Time `json:"sendAt,omitempty"`
+	Attempts        int        `json:"attempts"`
 	CreatedAt       time.Time  `json:"createdAt"`
 	SentAt          *time.Time `json:"sentAt,omitempty"`
 }
@@ -120,15 +124,25 @@ type messageResponse struct {
 func toMessageResponse(m messages.Message) messageResponse {
 	return messageResponse{
 		ID: m.ID, Channel: m.Channel, To: m.Recipient, Template: m.Template, TemplateVersion: m.TemplateVersion,
-		Status: m.Status, Error: m.Error, CreatedAt: m.CreatedAt, SentAt: m.SentAt,
+		Status: m.Status, Error: m.Error, DedupeKey: m.DedupeKey, SendAt: m.SendAt, Attempts: m.Attempts,
+		CreatedAt: m.CreatedAt, SentAt: m.SentAt,
 	}
 }
 
-// postMessage renderiza e envia na hora (fase B). A fila com novas tentativas é a fase C.
+// postMessage valida e renderiza na hora (erros de template voltam 422 já) e
+// entrega à fila: 202 queued. Pedido repetido com a mesma dedupe_key (ou
+// Idempotency-Key) devolve 200 com a mensagem original, sem novo envio.
 func (s *server) postMessage(w http.ResponseWriter, r *http.Request) {
 	c, _ := ClientFrom(r.Context())
 	var req messageRequest
 	if !decode(w, r, &req) {
+		return
+	}
+	if req.DedupeKey == "" {
+		req.DedupeKey = strings.TrimSpace(r.Header.Get("Idempotency-Key"))
+	}
+	if len(req.DedupeKey) > messages.MaxDedupeKey || strings.ContainsAny(req.DedupeKey, "\x00\r\n") {
+		writeProblem(w, http.StatusUnprocessableEntity, "invalid_dedupe_key", "dedupe_key (ou Idempotency-Key) deve ter até 128 caracteres")
 		return
 	}
 	if req.Channel != messages.ChannelEmail {
@@ -140,6 +154,15 @@ func (s *server) postMessage(w http.ResponseWriter, r *http.Request) {
 		writeProblem(w, http.StatusUnprocessableEntity, "invalid_recipient", "e-mail do destinatário inválido")
 		return
 	}
+	if req.SendAt != nil {
+		now := s.now()
+		if !req.SendAt.After(now) || req.SendAt.After(now.Add(messages.MaxSchedule)) {
+			writeProblem(w, http.StatusUnprocessableEntity, "invalid_send_at", "send_at deve estar no futuro e em até 30 dias (RFC 3339, ex.: 2026-12-24T09:00:00-03:00)")
+			return
+		}
+		utc := req.SendAt.UTC()
+		req.SendAt = &utc
+	}
 	t, err := s.store.LatestTemplate(r.Context(), c.ID, req.Template)
 	if errors.Is(err, templates.ErrNotFound) {
 		writeProblem(w, http.StatusUnprocessableEntity, "unknown_template", "template não encontrado: "+req.Template)
@@ -149,47 +172,31 @@ func (s *server) postMessage(w http.ResponseWriter, r *http.Request) {
 		s.internal(w, "ler template", err)
 		return
 	}
-	rendered, err := templates.Render(t, req.Data)
-	switch {
-	case errors.Is(err, templates.ErrMissingVariable):
-		writeProblem(w, http.StatusUnprocessableEntity, "missing_variable", err.Error())
-		return
-	case err != nil:
-		writeProblem(w, http.StatusUnprocessableEntity, "render_error", err.Error())
+	if _, err := templates.Render(t, req.Data); err != nil {
+		code := "render_error"
+		if errors.Is(err, templates.ErrMissingVariable) {
+			code = "missing_variable"
+		}
+		writeProblem(w, http.StatusUnprocessableEntity, code, err.Error())
 		return
 	}
 
-	m, err := s.store.CreateMessage(r.Context(), messages.Message{
+	m, created, err := s.queue.Enqueue(r.Context(), messages.Message{
 		ClientID: c.ID, Channel: messages.ChannelEmail, Recipient: to.Address,
-		Template: t.Name, TemplateVersion: t.Version, Data: req.Data, Status: messages.StatusQueued,
+		Template: t.Name, TemplateVersion: t.Version, Data: req.Data,
+		DedupeKey: req.DedupeKey, SendAt: req.SendAt,
 	})
 	if err != nil {
-		s.internal(w, "gravar mensagem", err)
+		s.internal(w, "enfileirar mensagem", err)
 		return
 	}
-
-	sendErr := s.mail.Send(r.Context(), mailer.Email{
-		From: s.from, To: to.Address, Subject: rendered.Subject, Text: rendered.Text, HTML: rendered.HTML,
-	})
-	status, errText := messages.StatusSent, ""
-	if sendErr != nil {
-		status, errText = messages.StatusFailed, sendErr.Error()
-		s.log.Warn("envio falhou", "message", m.ID, "err", sendErr)
-	}
-	// Grava o resultado mesmo se o cliente desistiu da requisição.
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 5*time.Second)
-	defer cancel()
-	m, err = s.store.FinishMessage(ctx, c.ID, m.ID, status, errText)
-	if err != nil {
-		s.internal(w, "atualizar mensagem", err)
+	if !created {
+		w.Header().Set("Idempotent-Replayed", "true")
+		writeJSON(w, http.StatusOK, toMessageResponse(m))
 		return
 	}
-	if sendErr != nil {
-		writeProblemWith(w, problem{Status: http.StatusBadGateway, Code: "delivery_failed",
-			Detail: "o servidor de e-mail recusou ou não respondeu; consulte GET /v1/messages/" + m.ID, MessageID: m.ID})
-		return
-	}
-	writeJSON(w, http.StatusCreated, toMessageResponse(m))
+	w.Header().Set("Location", "/v1/messages/"+m.ID)
+	writeJSON(w, http.StatusAccepted, toMessageResponse(m))
 }
 
 func (s *server) getMessage(w http.ResponseWriter, r *http.Request) {

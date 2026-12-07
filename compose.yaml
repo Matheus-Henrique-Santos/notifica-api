@@ -31,6 +31,7 @@ services:
     build: .
     image: notifica-api:dev
     restart: unless-stopped
+    stop_grace_period: 30s # a fila termina os envios em andamento
     depends_on:
       db:
         condition: service_healthy

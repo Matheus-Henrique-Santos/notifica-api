@@ -5,6 +5,7 @@ import (
 	"errors"
 	"testing"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/testcontainers/testcontainers-go"
 	"github.com/testcontainers/testcontainers-go/modules/postgres"
 
@@ -146,27 +147,47 @@ func TestIntegracao(t *testing.T) {
 			t.Fatalf("cliente B leu template de A: %v", err)
 		}
 
-		m, err := s.CreateMessage(ctx, messages.Message{ClientID: a.ID, Channel: "email", Recipient: "ana@exemplo.com",
-			Template: "boas-vindas", TemplateVersion: 2, Data: map[string]any{"nome": "Ana"}, Status: messages.StatusQueued})
-		if err != nil || m.ID == "" || m.Data["nome"] != "Ana" {
+		semFila := func(context.Context, pgx.Tx, messages.Message) error { return nil }
+		m, criou, err := s.InsertMessage(ctx, messages.Message{ClientID: a.ID, Channel: "email", Recipient: "ana@exemplo.com",
+			Template: "boas-vindas", TemplateVersion: 2, Data: map[string]any{"nome": "Ana"}}, semFila)
+		if err != nil || !criou || m.ID == "" || m.Status != "queued" || m.Data["nome"] != "Ana" {
 			t.Fatalf("criar mensagem: %+v %v", m, err)
 		}
-		if _, err := s.FinishMessage(ctx, b.ID, m.ID, messages.StatusSent, ""); !errors.Is(err, messages.ErrNotFound) {
-			t.Fatalf("cliente B alterou mensagem de A: %v", err)
+		if err := s.RecordAttempt(ctx, m.ID, messages.StatusQueued, "conexão recusada", 1); err != nil {
+			t.Fatal(err)
 		}
-		f, err := s.FinishMessage(ctx, a.ID, m.ID, messages.StatusFailed, "conexão recusada")
-		if err != nil || f.Status != "failed" || f.Error != "conexão recusada" || f.SentAt != nil {
-			t.Fatalf("failed: %+v %v", f, err)
+		if err := s.RecordAttempt(ctx, m.ID, messages.StatusSent, "", 2); err != nil {
+			t.Fatal(err)
 		}
-		f, err = s.FinishMessage(ctx, a.ID, m.ID, messages.StatusSent, "")
-		if err != nil || f.SentAt == nil {
+		f, err := s.MessageByID(ctx, a.ID, m.ID)
+		if err != nil || f.Status != "sent" || f.Attempts != 2 || f.SentAt == nil || f.Error != "" {
 			t.Fatalf("sent: %+v %v", f, err)
+		}
+		// Mensagem final não volta a mudar (entrega repetida do job).
+		if err := s.RecordAttempt(ctx, m.ID, messages.StatusFailed, "x", 3); err != nil {
+			t.Fatal(err)
+		}
+		if f, _ := s.MessageByID(ctx, a.ID, m.ID); f.Status != "sent" {
+			t.Fatalf("mensagem final mudou: %+v", f)
+		}
+		entrega, tpl, err := s.Delivery(ctx, m.ID)
+		if err != nil || entrega.Recipient != "ana@exemplo.com" || tpl.Version != 2 || tpl.HTML == "" {
+			t.Fatalf("delivery: %+v %+v %v", entrega, tpl, err)
+		}
+		// Falha ao agendar desfaz a mensagem (mesma transação).
+		_, _, err = s.InsertMessage(ctx, messages.Message{ClientID: a.ID, Channel: "email", Recipient: "rollback@exemplo.com",
+			Template: "boas-vindas", TemplateVersion: 2},
+			func(context.Context, pgx.Tx, messages.Message) error { return errors.New("fila fora") })
+		var n int
+		_ = s.Pool.QueryRow(ctx, `SELECT count(*) FROM messages WHERE recipient = 'rollback@exemplo.com'`).Scan(&n)
+		if err == nil || n != 0 {
+			t.Fatalf("mensagem sem job ficou gravada: err=%v n=%d", err, n)
 		}
 		if _, err := s.MessageByID(ctx, b.ID, m.ID); !errors.Is(err, messages.ErrNotFound) {
 			t.Fatalf("cliente B leu mensagem de A: %v", err)
 		}
-		if _, err := s.CreateMessage(ctx, messages.Message{ClientID: a.ID, Channel: "email", Recipient: "x@y.test",
-			Template: "boas-vindas", TemplateVersion: 9, Status: messages.StatusQueued}); err == nil {
+		if _, _, err := s.InsertMessage(ctx, messages.Message{ClientID: a.ID, Channel: "email", Recipient: "x@y.test",
+			Template: "boas-vindas", TemplateVersion: 9}, semFila); err == nil {
 			t.Fatal("aceitou versão de template inexistente")
 		}
 	})

@@ -69,7 +69,7 @@ jobs:
           chave=$(docker compose exec -T api /notifica create-client --name Torque --scopes messages:write | tail -n 1)
           curl -fsS localhost:8090/v1/me -H "Authorization: Bearer $chave" | jq -e '.name == "Torque" and .scopes == ["messages:write"]'
           ./dev.sh status
-      - name: Template versionado e e-mail entregue no Mailpit
+      - name: Template versionado, fila (202 → sent) e e-mail no Mailpit
         run: |
           set -euo pipefail
           H='Authorization: Bearer nt_dev_matheus_123'
@@ -77,14 +77,26 @@ jobs:
           tpl='{"subject":"Revisão do {{.placa}} amanhã","text":"Olá, {{.nome}}!","html":"<p>Olá, <b>{{.nome}}</b>!</p>"}'
           test "$(curl -s -o /dev/null -w '%{http_code}' -X PUT localhost:8090/v1/templates/lembrete -H "$H" -H "$J" -d "$tpl")" = 201
           test "$(curl -s -o /dev/null -w '%{http_code}' -X PUT localhost:8090/v1/templates/lembrete -H "$H" -H "$J" -d "$tpl")" = 200
-          curl -fsS localhost:8090/v1/messages -H "$H" -H "$J" \
-            -d '{"channel":"email","to":"ana@exemplo.com","template":"lembrete","data":{"placa":"ABC1D23","nome":"Ana"}}' | tee m.json
-          jq -e '.status == "sent" and .templateVersion == 1' m.json
-          curl -fsS localhost:8095/api/v1/messages | tee inbox.json | jq -e '.messages[0].Subject == "Revisão do ABC1D23 amanhã" and .messages[0].To[0].Address == "ana@exemplo.com"'
-          curl -fsS "localhost:8090/v1/messages/$(jq -r .id m.json)" -H "$H" | jq -e '.sentAt != null'
+          corpo='{"channel":"email","to":"ana@exemplo.com","template":"lembrete","data":{"placa":"ABC1D23","nome":"Ana"}}'
+          test "$(curl -s -o m.json -w '%{http_code}' localhost:8090/v1/messages -H "$H" -H "$J" -H 'Idempotency-Key: os-42' -d "$corpo")" = 202
+          jq -e '.status == "queued" and .templateVersion == 1 and .dedupeKey == "os-42"' m.json
+          id=$(jq -r .id m.json)
+          # Pedido repetido com a mesma chave: 200 com a mesma mensagem, sem 2º e-mail.
+          test "$(curl -s -o m2.json -w '%{http_code}' localhost:8090/v1/messages -H "$H" -H "$J" -H 'Idempotency-Key: os-42' -d "$corpo")" = 200
+          test "$(jq -r .id m2.json)" = "$id"
+          for _ in $(seq 1 60); do
+            status=$(curl -fsS "localhost:8090/v1/messages/$id" -H "$H" | jq -r .status)
+            [ "$status" != queued ] && break
+            sleep 0.5
+          done
+          curl -fsS "localhost:8090/v1/messages/$id" -H "$H" | tee final.json | jq -e '.status == "sent" and .attempts == 1 and .sentAt != null'
+          curl -fsS localhost:8095/api/v1/messages | tee inbox.json | jq -e '.messages_count == 1 and .messages[0].Subject == "Revisão do ABC1D23 amanhã" and .messages[0].To[0].Address == "ana@exemplo.com"'
           test "$(curl -s -o err.json -w '%{http_code}' localhost:8090/v1/messages -H "$H" -H "$J" \
             -d '{"channel":"email","to":"ana@exemplo.com","template":"lembrete","data":{}}')" = 422
           jq -e '.code == "missing_variable"' err.json
+          test "$(curl -s -o err.json -w '%{http_code}' localhost:8090/v1/messages -H "$H" -H "$J" \
+            -d '{"channel":"email","to":"ana@exemplo.com","template":"lembrete","data":{"placa":"X","nome":"Y"},"send_at":"2020-01-01T00:00:00Z"}')" = 422
+          jq -e '.code == "invalid_send_at"' err.json
       - name: Reinício mantém o seed idempotente
         run: |
           docker compose restart api

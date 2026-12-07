@@ -15,7 +15,6 @@ import (
 
 	"github.com/Matheus-Henrique-Santos/notifica-api/internal/apikey"
 	"github.com/Matheus-Henrique-Santos/notifica-api/internal/clients"
-	"github.com/Matheus-Henrique-Santos/notifica-api/internal/mailer"
 	"github.com/Matheus-Henrique-Santos/notifica-api/internal/messages"
 	"github.com/Matheus-Henrique-Santos/notifica-api/internal/templates"
 )
@@ -59,22 +58,21 @@ func (f *fakeStore) LatestTemplate(_ context.Context, clientID, name string) (te
 	return vs[len(vs)-1], nil
 }
 
-func (f *fakeStore) CreateMessage(_ context.Context, m messages.Message) (messages.Message, error) {
+// Enqueue imita a fila: grava como queued e respeita a dedupe_key por cliente.
+func (f *fakeStore) Enqueue(_ context.Context, m messages.Message) (messages.Message, bool, error) {
+	if m.DedupeKey != "" {
+		for _, e := range f.messages {
+			if e.ClientID == m.ClientID && e.DedupeKey == m.DedupeKey {
+				return e, false, nil
+			}
+		}
+	}
 	f.seq++
 	m.ID = fmt.Sprintf("00000000-0000-0000-0000-%012d", f.seq)
+	m.Status = messages.StatusQueued
 	m.CreatedAt = time.Now()
 	f.messages[m.ID] = m
-	return m, nil
-}
-
-func (f *fakeStore) FinishMessage(_ context.Context, clientID, id, status, errText string) (messages.Message, error) {
-	m, ok := f.messages[id]
-	if !ok || m.ClientID != clientID {
-		return messages.Message{}, messages.ErrNotFound
-	}
-	m.Status, m.Error = status, errText
-	f.messages[id] = m
-	return m, nil
+	return m, true, nil
 }
 
 func (f *fakeStore) MessageByID(_ context.Context, clientID, id string) (messages.Message, error) {
@@ -83,19 +81,6 @@ func (f *fakeStore) MessageByID(_ context.Context, clientID, id string) (message
 		return messages.Message{}, messages.ErrNotFound
 	}
 	return m, nil
-}
-
-type fakeMail struct {
-	sent []mailer.Email
-	err  error
-}
-
-func (f *fakeMail) Send(_ context.Context, e mailer.Email) error {
-	if f.err != nil {
-		return f.err
-	}
-	f.sent = append(f.sent, e)
-	return nil
 }
 
 type fakeDB struct{ err error }
@@ -107,7 +92,7 @@ const chaveTorque = "nt_torque_chave_de_teste"
 func novo(t *testing.T, store *fakeStore, db fakeDB) (http.Handler, *bytes.Buffer) {
 	t.Helper()
 	logs := &bytes.Buffer{}
-	return New(Deps{Store: store, DB: db, Mail: &fakeMail{}, From: "nao-responda@notifica.test", Log: slog.New(slog.NewJSONHandler(logs, nil))}), logs
+	return New(Deps{Store: store, Queue: store, DB: db, Log: slog.New(slog.NewJSONHandler(logs, nil))}), logs
 }
 
 func lojaPadrao() *fakeStore {

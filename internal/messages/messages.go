@@ -13,7 +13,7 @@ const (
 	StatusFailed = "failed"
 )
 
-// ChannelEmail é o único canal da fase B (WhatsApp e push entram na fase E).
+// ChannelEmail é o único canal por enquanto (WhatsApp e push entram na fase E).
 const ChannelEmail = "email"
 
 // ErrNotFound indica mensagem inexistente ou de outro cliente.
@@ -30,6 +30,15 @@ type Message struct {
 	Data            map[string]any
 	Status          string
 	Error           string
+	DedupeKey       string     // opcional; única por cliente
+	SendAt          *time.Time // agendamento; nil = o quanto antes
+	Attempts        int
 	CreatedAt       time.Time
 	SentAt          *time.Time
 }
+
+// MaxDedupeKey é o tamanho máximo de dedupe_key / Idempotency-Key.
+const MaxDedupeKey = 128
+
+// MaxSchedule é o quanto send_at pode estar no futuro.
+const MaxSchedule = 30 * 24 * time.Hour

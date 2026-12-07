@@ -22,6 +22,7 @@ import (
 	"github.com/Matheus-Henrique-Santos/notifica-api/internal/config"
 	"github.com/Matheus-Henrique-Santos/notifica-api/internal/httpapi"
 	"github.com/Matheus-Henrique-Santos/notifica-api/internal/mailer"
+	"github.com/Matheus-Henrique-Santos/notifica-api/internal/queue"
 	"github.com/Matheus-Henrique-Santos/notifica-api/internal/store"
 )
 
@@ -92,18 +93,34 @@ func serve(log *slog.Logger) error {
 		log.Info("cliente de desenvolvimento pronto", "nome", "Matheus", "chave", config.DevKey, "criado_agora", criou)
 	}
 
+	q, err := queue.New(s, mailer.SMTP{
+		Host: cfg.SMTPHost, Port: cfg.SMTPPort,
+		Username: cfg.SMTPUsername, Password: cfg.SMTPPassword,
+		Timeout: 10 * time.Second,
+	}, cfg.MailFrom, log, queue.Options{})
+	if err != nil {
+		return err
+	}
+	// A fila usa o próprio ctx: o sinal de parada só para de buscar jobs novos
+	// depois que o HTTP encerrar (Stop abaixo espera os envios em andamento).
+	if err := q.Start(context.WithoutCancel(ctx)); err != nil {
+		return err
+	}
+	defer func() {
+		stopCtx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		defer cancel()
+		if err := q.Stop(stopCtx); err != nil {
+			log.Warn("fila: parada forçada", "err", err)
+		}
+	}()
+
 	srv := &http.Server{
 		Addr: fmt.Sprintf(":%d", cfg.Port),
 		Handler: httpapi.New(httpapi.Deps{
 			Store: s,
+			Queue: q,
 			DB:    s,
-			Mail: mailer.SMTP{
-				Host: cfg.SMTPHost, Port: cfg.SMTPPort,
-				Username: cfg.SMTPUsername, Password: cfg.SMTPPassword,
-				Timeout: 10 * time.Second,
-			},
-			From: cfg.MailFrom,
-			Log:  log,
+			Log:   log,
 		}),
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       15 * time.Second,

@@ -22,7 +22,7 @@ Nasceu de uma necessidade repetida nos meus projetos: lembretes de agendamento d
 
 - [x] **A** — scaffold, CI, chave de API multi-cliente, migrations, Docker e scripts de desenvolvimento
 - [x] **B** — e-mail (SMTP; Mailpit no dev) e templates versionados por cliente (envio síncrono até a fase C)
-- [ ] **C** — fila no PostgreSQL (River), tentativas com backoff, deduplicação por chave, agendamento (`send_at`)
+- [x] **C** — fila no PostgreSQL (River), tentativas com backoff, deduplicação por chave, agendamento (`send_at`)
 - [ ] **D** — preferências do destinatário, opt-out por link e horário de silêncio
 - [ ] **E** — WhatsApp Cloud API e Web Push (VAPID)
 - [ ] **F** — webhooks de status assinados com HMAC-SHA256
@@ -39,8 +39,8 @@ Todas as rotas `/v1` exigem `Authorization: Bearer nt_…`. Cada cliente só enx
 | GET | `/v1/me` | qualquer | `200 {"id","name","scopes"}` — quem é o cliente da chave |
 | PUT | `/v1/templates/{nome}` | `messages:write` | `201` versão nova · `200` conteúdo igual ao da última (idempotente) · `422 invalid_template` |
 | GET | `/v1/templates/{nome}` | `messages:read` | `200` última versão · `404` |
-| POST | `/v1/messages` | `messages:write` | `201 {"id","status":"sent",…}` · `422` (`unsupported_channel`, `invalid_recipient`, `unknown_template`, `missing_variable`) · `502 delivery_failed` com `messageId` |
-| GET | `/v1/messages/{id}` | `messages:read` | `200` com `status` (`queued`/`sent`/`failed`), `error`, `sentAt` · `404` |
+| POST | `/v1/messages` | `messages:write` | `202 {"id","status":"queued",…}` + `Location` · `200` + `Idempotent-Replayed: true` se a `dedupe_key` já foi usada · `422` (`unsupported_channel`, `invalid_recipient`, `unknown_template`, `missing_variable`, `invalid_send_at`, `invalid_dedupe_key`) |
+| GET | `/v1/messages/{id}` | `messages:read` | `200` com `status` (`queued`/`sent`/`failed`), `attempts`, `error` (último), `sendAt`, `sentAt` · `404` |
 
 Erros seguem a RFC 9457, sempre com `code`:
 
@@ -61,7 +61,19 @@ curl http://localhost:8090/v1/messages -H "$H" -H 'content-type: application/jso
   -d '{"channel":"email","to":"ana@exemplo.com","template":"lembrete-revisao","data":{"placa":"ABC1D23","nome":"Ana","hora":"09:00"}}'
 ```
 
-O e-mail aparece no Mailpit em http://localhost:8095. Mudar o conteúdo do template cria a versão 2; mensagens antigas guardam a versão usada.
+O e-mail aparece no Mailpit em http://localhost:8095. Mudar o conteúdo do template cria a versão 2; mensagens antigas guardam (e são enviadas com) a versão usada no pedido.
+
+### Fila, tentativas, deduplicação e agendamento
+
+- O `POST /v1/messages` valida e renderiza na hora (erro de template volta `422` já) e responde `202 queued`; o envio sai da fila [River](https://riverqueue.com) no próprio PostgreSQL. A mensagem e o job são gravados **na mesma transação**: não existe pedido aceito sem envio agendado.
+- Falha no SMTP → nova tentativa com backoff exponencial, até **5 tentativas**; esgotou → `failed` com o último erro. Acompanhe por `GET /v1/messages/{id}` (`attempts`, `error`).
+- `dedupe_key` (até 128 caracteres, única por cliente) — ou o header `Idempotency-Key`, quando o corpo não traz — evita envio duplicado: repetir o pedido devolve `200` com a mensagem original, mesmo com pedidos simultâneos.
+- `send_at` (RFC 3339, no futuro e em até 30 dias) agenda o envio: `"send_at":"2026-12-24T09:00:00-03:00"`.
+
+```bash
+curl http://localhost:8090/v1/messages -H "$H" -H 'content-type: application/json' -H 'Idempotency-Key: os-42-lembrete' \
+  -d '{"channel":"email","to":"ana@exemplo.com","template":"lembrete-revisao","data":{"placa":"ABC1D23","nome":"Ana","hora":"09:00"},"send_at":"2026-12-24T09:00:00-03:00"}'
+```
 
 ### Criar a chave de um sistema cliente
 
@@ -134,6 +146,7 @@ internal/config       # variáveis de ambiente (valida DEV_SEED x produção)
 internal/httpapi      # rotas, autenticação, problem+json
 internal/mailer       # montagem MIME e envio SMTP
 internal/messages     # mensagem e estados
+internal/queue        # River: job de envio, tentativas e backoff
 internal/store        # pgx + migrations goose embutidas
 internal/templates    # validação e renderização (texto e HTML com escape)
 ```
