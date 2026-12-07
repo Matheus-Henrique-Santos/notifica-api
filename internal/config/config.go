@@ -35,6 +35,14 @@ type Config struct {
 	WhatsAppGraphVersion string
 	// WhatsAppTokenKey (32 bytes em base64) cifra os tokens dos clientes; vazio = credenciais desligadas.
 	WhatsAppTokenKey string
+	// Callback de status da Meta: App Secret (assinatura X-Hub-Signature-256) e
+	// verify token do cadastro da URL. Sem App Secret a rota fica desligada.
+	WhatsAppAppSecret   string
+	WhatsAppVerifyToken string
+
+	// WebhookAllowPrivate aceita webhooks em http:// e rede local (receptor no
+	// próprio PC). Padrão true fora de production; recusado em production (SSRF).
+	WebhookAllowPrivate bool
 }
 
 // devUnsubscribeSecret só vale fora de production (lá UNSUBSCRIBE_SECRET é obrigatório).
@@ -42,6 +50,12 @@ const devUnsubscribeSecret = "dev-unsubscribe-secret-nao-use-em-producao"
 
 // devWhatsAppTokenKey só vale fora de production ("dev-whatsapp-key-nao-use-em-prod" em base64).
 const devWhatsAppTokenKey = "ZGV2LXdoYXRzYXBwLWtleS1uYW8tdXNlLWVtLXByb2Q="
+
+// Segredos do callback da Meta usados só fora de production (dev e CI).
+const (
+	devWhatsAppAppSecret   = "dev-whatsapp-app-secret"
+	devWhatsAppVerifyToken = "dev-verify-token"
+)
 
 // DevKey é a chave do cliente de desenvolvimento "Matheus" (só com DEV_SEED=true fora de production).
 const DevKey = "nt_dev_matheus_123"
@@ -66,6 +80,8 @@ func Load(getenv func(string) string) (Config, error) {
 		WhatsAppGraphURL:     orDefault(getenv("WHATSAPP_GRAPH_URL"), "https://graph.facebook.com"),
 		WhatsAppGraphVersion: orDefault(getenv("WHATSAPP_GRAPH_VERSION"), "v23.0"),
 		WhatsAppTokenKey:     strings.TrimSpace(getenv("WHATSAPP_TOKEN_KEY")),
+		WhatsAppAppSecret:    strings.TrimSpace(getenv("WHATSAPP_APP_SECRET")),
+		WhatsAppVerifyToken:  strings.TrimSpace(getenv("WHATSAPP_VERIFY_TOKEN")),
 	}
 	if c.AppEnv == "" {
 		c.AppEnv = "production"
@@ -90,6 +106,16 @@ func Load(getenv func(string) string) (Config, error) {
 	}
 	if c.AutoMigrate, err = parseBool(getenv, "AUTO_MIGRATE"); err != nil {
 		return c, err
+	}
+	c.WebhookAllowPrivate = c.AppEnv != "production"
+	if strings.TrimSpace(getenv("WEBHOOK_ALLOW_PRIVATE")) != "" {
+		if c.WebhookAllowPrivate, err = parseBool(getenv, "WEBHOOK_ALLOW_PRIVATE"); err != nil {
+			return c, err
+		}
+	}
+	if c.AppEnv != "production" {
+		c.WhatsAppAppSecret = orDefault(c.WhatsAppAppSecret, devWhatsAppAppSecret)
+		c.WhatsAppVerifyToken = orDefault(c.WhatsAppVerifyToken, devWhatsAppVerifyToken)
 	}
 	if c.UnsubscribeSecret == "" && c.AppEnv != "production" {
 		c.UnsubscribeSecret = devUnsubscribeSecret
@@ -127,6 +153,9 @@ func (c Config) validate() error {
 		return fmt.Errorf("config: WHATSAPP_DRIVER deve ser cloud ou fake, veio %q", c.WhatsAppDriver)
 	case c.WhatsAppDriver == "fake" && c.AppEnv == "production":
 		return errors.New("config: WHATSAPP_DRIVER=fake é recusado com APP_ENV=production")
+	}
+	if c.WebhookAllowPrivate && c.AppEnv == "production" {
+		return errors.New("config: WEBHOOK_ALLOW_PRIVATE=true é recusado com APP_ENV=production (webhooks para a rede interna abrem SSRF)")
 	}
 	if len(c.UnsubscribeSecret) < 32 {
 		return errors.New("config: UNSUBSCRIBE_SECRET deve ter ao menos 32 caracteres (obrigatório em production)")

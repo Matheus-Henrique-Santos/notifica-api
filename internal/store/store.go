@@ -27,6 +27,9 @@ var migrationsFS embed.FS
 // Store guarda o pool de conexões.
 type Store struct {
 	Pool *pgxpool.Pool
+	// deliveries agenda as entregas de webhook criadas numa transação (a fila
+	// liga isso em queue.New); nil = ficam pending sem envio (testes do store).
+	deliveries DeliveryScheduler
 }
 
 // Open cria o pool (as conexões abrem sob demanda).

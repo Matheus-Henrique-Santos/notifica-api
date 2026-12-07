@@ -137,6 +137,31 @@ jobs:
           curl -fsS -X PUT localhost:8090/v1/channels/whatsapp -H "$H" -H "$J" -d '{"phone_number_id":"106540352242922","access_token":"EAAG-token-de-teste-0123456789"}' | tee conta.json
           ! grep -q EAAG conta.json
           test "$(docker compose exec -T db psql -U notifica -d notifica -tAc "select count(*) from whatsapp_accounts where token_sealed like '%EAAG%'")" = 0
+      - name: Confirmações da Meta e inscrição de webhooks
+        run: |
+          set -euo pipefail
+          H='Authorization: Bearer nt_dev_matheus_123'
+          J='content-type: application/json'
+          test "$(curl -fsS 'localhost:8090/v1/whatsapp/webhook?hub.mode=subscribe&hub.verify_token=dev-verify-token&hub.challenge=4242')" = 4242
+          test "$(curl -s -o /dev/null -w '%{http_code}' 'localhost:8090/v1/whatsapp/webhook?hub.mode=subscribe&hub.verify_token=errado&hub.challenge=1')" = 403
+          id=$(curl -fsS localhost:8090/v1/messages -H "$H" -H "$J" \
+            -d '{"channel":"whatsapp","to":"+5511912345678","template":"revisao-wa","data":{"nome":"Bia","placa":"XYZ9A87"}}' | jq -r .id)
+          for _ in $(seq 1 60); do
+            wamid=$(curl -fsS "localhost:8090/v1/messages/$id" -H "$H" | jq -r '.providerMessageId // empty')
+            [ -n "$wamid" ] && break
+            sleep 0.5
+          done
+          body=$(jq -cn --arg w "$wamid" '{object:"whatsapp_business_account",entry:[{id:"1",changes:[{field:"messages",value:{statuses:[{id:$w,status:"read",timestamp:"1765000000"}]}}]}]}')
+          sig=$(printf '%s' "$body" | openssl dgst -sha256 -hmac dev-whatsapp-app-secret | sed 's/^.* //')
+          test "$(curl -s -o /dev/null -w '%{http_code}' localhost:8090/v1/whatsapp/webhook -H "$J" -H 'X-Hub-Signature-256: sha256=00' -d "$body")" = 401
+          curl -fsS localhost:8090/v1/whatsapp/webhook -H "$J" -H "X-Hub-Signature-256: sha256=$sig" -d "$body" | jq -e '.matched == 1'
+          curl -fsS "localhost:8090/v1/messages/$id" -H "$H" | jq -e '.readAt == "2025-12-06T05:46:40Z" and .deliveredAt != null'
+          test "$(curl -s -o err.json -w '%{http_code}' localhost:8090/v1/webhooks -H "$H" -H "$J" -d '{"url":"http://host.docker.internal:9999/hook","events":["message.lido"]}')" = 422
+          jq -e '.code == "invalid_events"' err.json
+          curl -fsS localhost:8090/v1/webhooks -H "$H" -H "$J" -d '{"url":"http://host.docker.internal:9999/hook","events":["message.sent","message.read"]}' | tee wh.json
+          jq -e '(.secret | startswith("whsec_")) and .events == ["message.sent","message.read"]' wh.json
+          curl -fsS localhost:8090/v1/webhooks -H "$H" | jq -e '.data | length == 1 and (.[0] | has("secret") | not)'
+          curl -fsS "localhost:8090/v1/webhooks/$(jq -r .id wh.json)/deliveries" -H "$H" | jq -e '.data | type == "array"'
       - name: Reinício mantém o seed idempotente
         run: |
           docker compose restart api

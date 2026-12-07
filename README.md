@@ -25,7 +25,7 @@ Nasceu de uma necessidade repetida nos meus projetos: lembretes de agendamento d
 - [x] **C** — fila no PostgreSQL (River), tentativas com backoff, deduplicação por chave, agendamento (`send_at`)
 - [x] **D** — preferências do destinatário, opt-out por link e horário de silêncio
 - [x] **E** — WhatsApp Cloud API (template aprovado, token cifrado, driver fake no dev); Web Push (VAPID) fica para depois
-- [ ] **F** — webhooks de status assinados com HMAC-SHA256
+- [x] **F** — webhooks de status assinados com HMAC-SHA256 e confirmações de entrega/leitura do WhatsApp
 - [ ] **G** — OpenAPI 3.1, SDK TypeScript e pacote Laravel
 - [ ] **H** — revisão de ponta a ponta (domínio, segurança e documentação)
 
@@ -44,8 +44,13 @@ Todas as rotas `/v1` exigem `Authorization: Bearer nt_…`. Cada cliente só enx
 | GET | `/v1/recipients/{external_id}` | `messages:read` | `200` contatos, `channels` e `quiet_hours` · `404` |
 | POST | `/v1/recipients/{external_id}/preferences` | `messages:write` | `200` — altera só o que vier: `{"channels":{"email":false},"quiet_hours":{"start":"22:00","end":"07:00"}}` (`null` desliga a janela) · `422 invalid_quiet_hours` |
 | GET/POST | `/v1/unsubscribe/{token}` | pública (token assinado) | GET mostra a confirmação; POST desliga o canal · `400` link adulterado |
-| GET | `/v1/messages/{id}` | `messages:read` | `200` com `status` (`queued`/`sent`/`failed`), `attempts`, `error` (último), `sendAt`, `sentAt` · `404` |
+| GET | `/v1/messages/{id}` | `messages:read` | `200` com `status` (`queued`/`sent`/`failed`/`suppressed`), `attempts`, `error` (último), `sendAt`, `sentAt`, `deliveredAt`/`readAt` e `providerMessageId` (WhatsApp) · `404` |
 | PUT | `/v1/channels/whatsapp` | `admin` | `200 {"phone_number_id","configured":true}` — `{"phone_number_id","access_token"}` da Meta; o token é cifrado e nunca volta · `422` · `503 whatsapp_unavailable` sem `WHATSAPP_TOKEN_KEY` |
+| POST | `/v1/webhooks` | `messages:write` | `201 {"id","url","events","secret","createdAt"}` — `{"url","events":[…]}` · `422 invalid_url` / `invalid_events` / `too_many_webhooks` (10) |
+| GET | `/v1/webhooks` | `messages:read` | `200 {"data":[…]}` (sem o segredo) |
+| DELETE | `/v1/webhooks/{id}` | `messages:write` | `204` · `404 webhook_not_found` |
+| GET | `/v1/webhooks/{id}/deliveries` | `messages:read` | `200 {"data":[{"eventType","status","attempts","lastStatusCode","lastError",…}]}` · `?limit=` 1–200 |
+| GET/POST | `/v1/whatsapp/webhook` | assinatura da Meta | callback de status do WhatsApp (desafio `hub.challenge` e `X-Hub-Signature-256`) |
 | GET | `/v1/channels/whatsapp` | `messages:read` | `200 {"phone_number_id","configured"}` |
 | GET | `/v1/dev/outbox` | `messages:read` | só com o driver fake fora de produção: `200 {"data":[{"message_id","to","template","language","params"}]}` |
 
@@ -117,6 +122,32 @@ curl localhost:8090/v1/messages -H "$H" -H 'content-type: application/json' \
 - Recusas definitivas da Meta (ex.: `131026` número sem WhatsApp, template inexistente, token inválido) viram `failed` na hora, sem nova tentativa; `429`, `5xx` e limites de taxa tentam de novo com backoff. O `wamid` da Meta fica guardado na mensagem.
 - No PC e no CI o driver é **fake** (`WHATSAPP_DRIVER=fake`, recusado em produção): nada sai para a Meta e os envios aparecem em `GET /v1/dev/outbox`.
 
+### Webhooks de status
+
+O sistema cliente é avisado quando uma mensagem muda de estado: `message.sent`, `message.failed`, `message.suppressed` e, no WhatsApp, `message.delivered` e `message.read`.
+
+```bash
+curl localhost:8090/v1/webhooks -H "$H" -H 'content-type: application/json' \
+  -d '{"url":"https://torque.exemplo.com/webhooks/notifica","events":["message.sent","message.failed","message.read"]}'
+# → 201 {"id":"…","secret":"whsec_…"}   (o segredo só aparece nesta resposta)
+curl localhost:8090/v1/webhooks/ID/deliveries -H "$H"   # últimas entregas: status, tentativas, último HTTP
+```
+
+- Corpo: `{"id","type","createdAt","data":{"id","channel","to","recipient","template","status","error","attempts","providerMessageId","sentAt","deliveredAt","readAt"}}`.
+- Assinatura no cabeçalho `Notifica-Signature: t=<unix>,v1=<hex>` = HMAC-SHA256 com o `secret` sobre `t + "." + corpo cru` (mesmo formato do doc-forge e da agenda-api). Recuse se o `t` tiver mais de 5 minutos; `Notifica-Event` e `Notifica-Delivery` (id para deduplicar) vêm junto.
+- A entrega nasce na **mesma transação** que muda a mensagem (sem evento perdido nem evento de mudança que não aconteceu) e sai pela fila: qualquer 2xx confirma; senão até 8 tentativas com backoff.
+- Proteção contra SSRF: em produção só `https` e só IP público — conferido no cadastro e de novo no IP efetivamente conectado (DNS que muda de resposta não escapa); redirecionamentos não são seguidos. No PC (`WEBHOOK_ALLOW_PRIVATE`, padrão fora de produção) dá para apontar para `http://host.docker.internal:PORTA`.
+
+Verificação em PHP (Laravel):
+
+```php
+[$t, $v1] = sscanf(str_replace(',', ' ', $request->header('Notifica-Signature')), 't=%d v1=%s');
+$ok = abs(time() - $t) <= 300
+    && hash_equals(hash_hmac('sha256', $t.'.'.$request->getContent(), config('services.notifica.webhook_secret')), $v1);
+```
+
+**Confirmações do WhatsApp:** cadastre na Meta a URL de callback `https://SEU_HOST/v1/whatsapp/webhook` com o `WHATSAPP_VERIFY_TOKEN` e assine o campo `messages`. Cada notificação é conferida pelo `X-Hub-Signature-256` (HMAC com o `WHATSAPP_APP_SECRET`); `delivered` e `read` preenchem `deliveredAt`/`readAt` (fora de ordem e repetidos não duplicam evento) e `failed` tardio vira `failed` com o código da Meta.
+
 ### Criar a chave de um sistema cliente
 
 ```bash
@@ -172,6 +203,9 @@ A chave de desenvolvimento só é criada com `DEV_SEED=true`; com `APP_ENV=produ
 | `MAIL_FROM` | `notifica-api <nao-responda@notifica.test>` | remetente |
 | `WHATSAPP_DRIVER` | `cloud` em production, `fake` fora | `fake` grava em `GET /v1/dev/outbox` (recusado em production) |
 | `WHATSAPP_TOKEN_KEY` | vazia (chave dev fora de production) | 32 bytes em base64 (`openssl rand -base64 32`) que cifram os tokens dos clientes |
+| `WHATSAPP_APP_SECRET` | vazio (valor dev fora de production) | App Secret da Meta; confere o `X-Hub-Signature-256` do callback (vazio em produção = callback desligado) |
+| `WHATSAPP_VERIFY_TOKEN` | vazio (valor dev fora de production) | token do desafio `hub.verify_token` ao cadastrar o callback |
+| `WEBHOOK_ALLOW_PRIVATE` | `true` fora de production | aceita webhooks em `http://` e rede local; recusado em production |
 | `WHATSAPP_GRAPH_VERSION` / `WHATSAPP_GRAPH_URL` | `v23.0` / `https://graph.facebook.com` | versão e endereço da Graph API |
 
 ## Desenvolvimento

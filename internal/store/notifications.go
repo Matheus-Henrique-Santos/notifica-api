@@ -9,6 +9,7 @@ import (
 
 	"github.com/Matheus-Henrique-Santos/notifica-api/internal/messages"
 	"github.com/Matheus-Henrique-Santos/notifica-api/internal/templates"
+	"github.com/Matheus-Henrique-Santos/notifica-api/internal/webhooks"
 )
 
 // SaveTemplate grava uma versão nova se o conteúdo mudou; se for igual à última,
@@ -102,12 +103,12 @@ func templateDest(t *templates.Template, r *waRow) []any {
 
 const messageColumns = `id::text, client_id::text, channel, recipient, template_name, template_version, data,
 	status, error, coalesce(dedupe_key, ''), send_at, attempts, coalesce(recipient_external_id, ''),
-	coalesce(provider_message_id, ''), created_at, sent_at`
+	coalesce(provider_message_id, ''), created_at, sent_at, delivered_at, read_at`
 
 func scanMessage(row pgx.Row) (messages.Message, error) {
 	var m messages.Message
 	err := row.Scan(&m.ID, &m.ClientID, &m.Channel, &m.Recipient, &m.Template, &m.TemplateVersion,
-		&m.Data, &m.Status, &m.Error, &m.DedupeKey, &m.SendAt, &m.Attempts, &m.RecipientID, &m.ProviderID, &m.CreatedAt, &m.SentAt)
+		&m.Data, &m.Status, &m.Error, &m.DedupeKey, &m.SendAt, &m.Attempts, &m.RecipientID, &m.ProviderID, &m.CreatedAt, &m.SentAt, &m.DeliveredAt, &m.ReadAt)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return messages.Message{}, messages.ErrNotFound
 	}
@@ -151,6 +152,9 @@ func (s *Store) InsertMessage(ctx context.Context, m messages.Message, enqueue E
 			return err
 		}
 		created = true
+		if out.Status == messages.StatusSuppressed {
+			return s.emit(ctx, tx, webhooks.EventSuppressed, out)
+		}
 		if out.Status != messages.StatusQueued {
 			return nil
 		}
@@ -187,13 +191,30 @@ func (s *Store) Delivery(ctx context.Context, id string) (messages.Message, temp
 }
 
 // RecordAttempt registra uma tentativa de envio. status queued = vai tentar de
-// novo; sent e failed são finais (uma mensagem final não volta a mudar).
+// novo; sent e failed são finais (uma mensagem final não volta a mudar) e geram
+// o evento message.sent / message.failed na mesma transação.
 func (s *Store) RecordAttempt(ctx context.Context, id, status, errText string, attempt int) error {
-	_, err := s.Pool.Exec(ctx,
-		`UPDATE messages SET status = $2, error = $3, attempts = GREATEST(attempts, $4), updated_at = now(),
-		        sent_at = CASE WHEN $2 = 'sent' THEN now() END
-		 WHERE id = $1 AND status = 'queued'`,
-		id, status, errText, attempt)
+	err := pgx.BeginFunc(ctx, s.Pool, func(tx pgx.Tx) error {
+		m, err := scanMessage(tx.QueryRow(ctx,
+			`UPDATE messages SET status = $2, error = $3, attempts = GREATEST(attempts, $4), updated_at = now(),
+			        sent_at = CASE WHEN $2 = 'sent' THEN now() END
+			 WHERE id = $1 AND status = 'queued'
+			 RETURNING `+messageColumns,
+			id, status, errText, attempt))
+		if errors.Is(err, messages.ErrNotFound) {
+			return nil // já finalizada: nada muda, nenhum evento
+		}
+		if err != nil {
+			return err
+		}
+		switch m.Status {
+		case messages.StatusSent:
+			return s.emit(ctx, tx, webhooks.EventSent, m)
+		case messages.StatusFailed:
+			return s.emit(ctx, tx, webhooks.EventFailed, m)
+		}
+		return nil
+	})
 	if err != nil {
 		return fmt.Errorf("store: registrar tentativa: %w", err)
 	}

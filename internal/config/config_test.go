@@ -73,3 +73,25 @@ func TestSegredoDoDescadastro(t *testing.T) {
 		t.Fatal("aceitou PUBLIC_BASE_URL sem esquema")
 	}
 }
+
+func TestWebhooksERedeInterna(t *testing.T) {
+	base := map[string]string{"DATABASE_URL": "postgres://x", "UNSUBSCRIBE_SECRET": strings.Repeat("s", 32)}
+	c, err := Load(env(base))
+	if err != nil || c.WebhookAllowPrivate {
+		t.Fatalf("production deve recusar rede interna por padrão: %v %v", c.WebhookAllowPrivate, err)
+	}
+	if c.WhatsAppAppSecret != "" || c.WhatsAppVerifyToken != "" {
+		t.Fatal("segredos de desenvolvimento da Meta vazaram para production")
+	}
+	prod := map[string]string{"WEBHOOK_ALLOW_PRIVATE": "true"}
+	for k, v := range base {
+		prod[k] = v
+	}
+	if _, err := Load(env(prod)); err == nil || !strings.Contains(err.Error(), "WEBHOOK_ALLOW_PRIVATE") {
+		t.Fatalf("WEBHOOK_ALLOW_PRIVATE=true aceito em production: %v", err)
+	}
+	local, err := Load(env(map[string]string{"DATABASE_URL": "postgres://x", "APP_ENV": "local"}))
+	if err != nil || !local.WebhookAllowPrivate || local.WhatsAppAppSecret == "" || local.WhatsAppVerifyToken == "" {
+		t.Fatalf("padrões locais: %+v %v", local, err)
+	}
+}
