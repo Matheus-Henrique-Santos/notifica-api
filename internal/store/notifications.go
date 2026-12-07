@@ -172,12 +172,12 @@ func (s *Store) Delivery(ctx context.Context, id string) (messages.Message, temp
 	var m messages.Message
 	var row waRow
 	err := s.Pool.QueryRow(ctx,
-		`SELECT m.id::text, m.client_id::text, m.channel, m.recipient, m.data, m.status,
+		`SELECT m.id::text, m.client_id::text, m.channel, m.recipient, COALESCE(m.recipient_external_id, ''), m.data, m.status,
 		        t.name, t.version, t.subject, t.body_text, t.body_html, t.wa_name, t.wa_language, t.wa_params
 		 FROM messages m JOIN templates t
 		   ON t.client_id = m.client_id AND t.name = m.template_name AND t.version = m.template_version
 		 WHERE m.id = $1`, id,
-	).Scan(&m.ID, &m.ClientID, &m.Channel, &m.Recipient, &m.Data, &m.Status,
+	).Scan(&m.ID, &m.ClientID, &m.Channel, &m.Recipient, &m.RecipientID, &m.Data, &m.Status,
 		&t.Name, &t.Version, &t.Subject, &t.Text, &t.HTML, &row.name, &row.language, &row.params)
 	row.apply(&t)
 	if errors.Is(err, pgx.ErrNoRows) {
@@ -212,6 +212,8 @@ func (s *Store) RecordAttempt(ctx context.Context, id, status, errText string, a
 			return s.emit(ctx, tx, webhooks.EventSent, m)
 		case messages.StatusFailed:
 			return s.emit(ctx, tx, webhooks.EventFailed, m)
+		case messages.StatusSuppressed:
+			return s.emit(ctx, tx, webhooks.EventSuppressed, m)
 		}
 		return nil
 	})
@@ -219,6 +221,23 @@ func (s *Store) RecordAttempt(ctx context.Context, id, status, errText string, a
 		return fmt.Errorf("store: registrar tentativa: %w", err)
 	}
 	return nil
+}
+
+// ChannelOptedOut diz se o destinatário cadastrado desligou o canal (descadastro
+// ou preferência) — conferido de novo na hora do envio, porque a mensagem pode
+// ter ficado na fila (send_at, horário de silêncio, retentativas) depois do pedido.
+func (s *Store) ChannelOptedOut(ctx context.Context, clientID, externalID, channel string) (bool, error) {
+	var ligado bool
+	err := s.Pool.QueryRow(ctx,
+		`SELECT CASE $3 WHEN 'email' THEN email_enabled WHEN 'whatsapp' THEN whatsapp_enabled ELSE push_enabled END
+		 FROM recipients WHERE client_id = $1 AND external_id = $2`, clientID, externalID, channel).Scan(&ligado)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("store: ler preferência do destinatário: %w", err)
+	}
+	return !ligado, nil
 }
 
 // MessageByID devolve a mensagem se ela for do cliente.

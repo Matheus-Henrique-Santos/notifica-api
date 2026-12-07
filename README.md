@@ -169,9 +169,11 @@ Pré-requisito: Docker Desktop (Windows, com backend WSL2) ou Docker Engine (Lin
 ```powershell
 git clone https://github.com/Matheus-Henrique-Santos/notifica-api.git
 cd notifica-api
-powershell -ExecutionPolicy Bypass -File .\dev.ps1            # sobe
-.\dev.ps1 -Acao Status    # Logs | Down | Reset (-Sim pula a confirmação)
+powershell -ExecutionPolicy Bypass -File .\dev.ps1                 # sobe
+powershell -ExecutionPolicy Bypass -File .\dev.ps1 -Acao Status    # Logs | Down | Reset (-Sim pula a confirmação)
 ```
+
+(Para não repetir o `-ExecutionPolicy Bypass`, rode uma vez `Set-ExecutionPolicy -Scope CurrentUser RemoteSigned`; aí basta `.\dev.ps1 -Acao Status`.)
 
 **WSL / Linux**
 
@@ -191,6 +193,25 @@ O script confere o Docker, cria o `.env`, recusa as portas se estiverem ocupadas
 ```bash
 curl -s http://localhost:8090/v1/me -H 'Authorization: Bearer nt_dev_matheus_123'
 ```
+
+No PowerShell use `Invoke-RestMethod` (no Windows PowerShell 5.1 `curl` é apelido de outro comando e o `curl.exe` perde as aspas do JSON). O fluxo completo — template, destinatário, envio e consulta:
+
+```powershell
+$H = @{ Authorization = 'Bearer nt_dev_matheus_123' }
+$api = 'http://localhost:8090'
+function Json($obj) { [Text.Encoding]::UTF8.GetBytes(($obj | ConvertTo-Json -Depth 6)) }  # UTF-8: acentos chegam certos
+
+Invoke-RestMethod -Method Put "$api/v1/templates/lembrete" -Headers $H -ContentType 'application/json' `
+  -Body (Json @{ subject = 'Revisão do {{.placa}} amanhã'; text = 'Olá, {{.nome}}! Sair: {{.UnsubscribeURL}}' })
+Invoke-RestMethod -Method Put "$api/v1/recipients/cliente-42" -Headers $H -ContentType 'application/json' `
+  -Body (Json @{ email = 'ana@exemplo.com' })
+$m = Invoke-RestMethod -Method Post "$api/v1/messages" -Headers ($H + @{ 'Idempotency-Key' = 'os-42-lembrete' }) `
+  -ContentType 'application/json' `
+  -Body (Json @{ channel = 'email'; recipient = 'cliente-42'; template = 'lembrete'; data = @{ nome = 'Ana'; placa = 'ABC1D23' } })
+Start-Sleep 2; Invoke-RestMethod "$api/v1/messages/$($m.id)" -Headers $H    # status: sent (e o e-mail aparece no Mailpit)
+```
+
+Em erro 4xx o `Invoke-RestMethod` lança exceção; o corpo `problem+json` (com o `code`) fica em `$_.ErrorDetails.Message` dentro do `catch`.
 
 A chave de desenvolvimento só é criada com `DEV_SEED=true`; com `APP_ENV=production` o serviço **recusa subir** se `DEV_SEED` estiver ligado, porque essa chave é pública.
 

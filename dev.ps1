@@ -79,7 +79,7 @@ function Start-Stack {
     Test-Portas $valores
     Write-Host 'Subindo a stack (o primeiro build baixa as dependências do Go; pode levar alguns minutos)...'
     docker compose up -d --build --wait
-    if ($LASTEXITCODE -ne 0) { Stop-ComErro 'a stack não ficou saudável. Veja: .\dev.ps1 -Acao Logs' }
+    if ($LASTEXITCODE -ne 0) { Stop-ComErro 'a stack não ficou saudável. Veja: powershell -ExecutionPolicy Bypass -File .\dev.ps1 -Acao Logs' }
     Write-Host ''
     Write-Host 'notifica-api no ar:' -ForegroundColor Green
     Write-Host "  Saúde:     http://localhost:$($valores.APP_PORT)/health"

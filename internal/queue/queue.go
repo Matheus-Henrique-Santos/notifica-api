@@ -164,6 +164,16 @@ func (w *sendWorker) Work(ctx context.Context, job *river.Job[SendArgs]) error {
 	if m.Status != messages.StatusQueued {
 		return nil // já finalizada (entrega repetida do job): não envia de novo
 	}
+	if m.RecipientID != "" {
+		// Descadastro depois do pedido vale para o que ainda está na fila (opt-out/LGPD).
+		desligado, err := w.store.ChannelOptedOut(ctx, m.ClientID, m.RecipientID, m.Channel)
+		if err != nil {
+			return err
+		}
+		if desligado {
+			return w.store.RecordAttempt(ctx, m.ID, messages.StatusSuppressed, "o destinatário desligou o canal antes do envio", job.Attempt)
+		}
+	}
 	// Renderiza a versão gravada no pedido, não a mais nova do template.
 	send, err := w.prepare(m, t)
 	if err != nil {

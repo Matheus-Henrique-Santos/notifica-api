@@ -16,6 +16,7 @@ import (
 	"github.com/Matheus-Henrique-Santos/notifica-api/internal/clients"
 	"github.com/Matheus-Henrique-Santos/notifica-api/internal/mailer"
 	"github.com/Matheus-Henrique-Santos/notifica-api/internal/messages"
+	"github.com/Matheus-Henrique-Santos/notifica-api/internal/recipients"
 	"github.com/Matheus-Henrique-Santos/notifica-api/internal/store"
 	"github.com/Matheus-Henrique-Santos/notifica-api/internal/templates"
 )
@@ -210,6 +211,30 @@ func TestFilaIntegracao(t *testing.T) {
 		}
 		if m := esperar(t, s, c.ID, id); m.Status != messages.StatusSent || len(mail.enviados("dedupe@exemplo.com")) != 1 {
 			t.Fatalf("dedupe enviou %d vezes: %+v", len(mail.enviados("dedupe@exemplo.com")), m)
+		}
+	})
+
+	t.Run("descadastro depois do pedido → suppressed sem envio", func(t *testing.T) {
+		if _, _, err := s.UpsertRecipient(ctx, c.ID, recipients.Recipient{ExternalID: "cliente-optout", Email: "optout@exemplo.com"}); err != nil {
+			t.Fatal(err)
+		}
+		quando := time.Now().Add(time.Hour).UTC()
+		p := pedido("optout@exemplo.com")
+		p.RecipientID, p.SendAt = "cliente-optout", &quando
+		m, _, err := q.Enqueue(ctx, p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.DisableChannel(ctx, c.ID, "cliente-optout", "email"); err != nil {
+			t.Fatal(err)
+		}
+		// Antecipa o job agendado: o worker roda já, com o canal desligado.
+		if _, err := s.Pool.Exec(ctx, `UPDATE river_job SET state = 'available', scheduled_at = now() WHERE args->>'message_id' = $1`, m.ID); err != nil {
+			t.Fatal(err)
+		}
+		m = esperar(t, s, c.ID, m.ID)
+		if m.Status != messages.StatusSuppressed || len(mail.enviados("optout@exemplo.com")) != 0 {
+			t.Fatalf("mensagem: %+v, enviados=%d", m, len(mail.enviados("optout@exemplo.com")))
 		}
 	})
 
