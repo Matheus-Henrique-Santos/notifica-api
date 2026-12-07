@@ -28,10 +28,20 @@ type Config struct {
 	// PublicBaseURL monta links públicos (descadastro); UnsubscribeSecret assina esses links.
 	PublicBaseURL     string
 	UnsubscribeSecret string
+
+	// WhatsApp: driver "cloud" (Graph API da Meta) ou "fake" (caixa de saída local, só fora de production).
+	WhatsAppDriver       string
+	WhatsAppGraphURL     string
+	WhatsAppGraphVersion string
+	// WhatsAppTokenKey (32 bytes em base64) cifra os tokens dos clientes; vazio = credenciais desligadas.
+	WhatsAppTokenKey string
 }
 
 // devUnsubscribeSecret só vale fora de production (lá UNSUBSCRIBE_SECRET é obrigatório).
 const devUnsubscribeSecret = "dev-unsubscribe-secret-nao-use-em-producao"
+
+// devWhatsAppTokenKey só vale fora de production ("dev-whatsapp-key-nao-use-em-prod" em base64).
+const devWhatsAppTokenKey = "ZGV2LXdoYXRzYXBwLWtleS1uYW8tdXNlLWVtLXByb2Q="
 
 // DevKey é a chave do cliente de desenvolvimento "Matheus" (só com DEV_SEED=true fora de production).
 const DevKey = "nt_dev_matheus_123"
@@ -51,6 +61,11 @@ func Load(getenv func(string) string) (Config, error) {
 
 		PublicBaseURL:     strings.TrimRight(orDefault(getenv("PUBLIC_BASE_URL"), "http://localhost:8090"), "/"),
 		UnsubscribeSecret: getenv("UNSUBSCRIBE_SECRET"),
+
+		WhatsAppDriver:       strings.ToLower(strings.TrimSpace(getenv("WHATSAPP_DRIVER"))),
+		WhatsAppGraphURL:     orDefault(getenv("WHATSAPP_GRAPH_URL"), "https://graph.facebook.com"),
+		WhatsAppGraphVersion: orDefault(getenv("WHATSAPP_GRAPH_VERSION"), "v23.0"),
+		WhatsAppTokenKey:     strings.TrimSpace(getenv("WHATSAPP_TOKEN_KEY")),
 	}
 	if c.AppEnv == "" {
 		c.AppEnv = "production"
@@ -79,6 +94,15 @@ func Load(getenv func(string) string) (Config, error) {
 	if c.UnsubscribeSecret == "" && c.AppEnv != "production" {
 		c.UnsubscribeSecret = devUnsubscribeSecret
 	}
+	if c.WhatsAppDriver == "" {
+		c.WhatsAppDriver = "fake"
+		if c.AppEnv == "production" {
+			c.WhatsAppDriver = "cloud"
+		}
+	}
+	if c.WhatsAppTokenKey == "" && c.AppEnv != "production" {
+		c.WhatsAppTokenKey = devWhatsAppTokenKey
+	}
 	return c, c.validate()
 }
 
@@ -97,6 +121,12 @@ func (c Config) validate() error {
 	}
 	if c.DevSeed && c.AppEnv == "production" {
 		return errors.New("config: DEV_SEED=true é recusado com APP_ENV=production (a chave de desenvolvimento é pública)")
+	}
+	switch {
+	case c.WhatsAppDriver != "fake" && c.WhatsAppDriver != "cloud":
+		return fmt.Errorf("config: WHATSAPP_DRIVER deve ser cloud ou fake, veio %q", c.WhatsAppDriver)
+	case c.WhatsAppDriver == "fake" && c.AppEnv == "production":
+		return errors.New("config: WHATSAPP_DRIVER=fake é recusado com APP_ENV=production")
 	}
 	if len(c.UnsubscribeSecret) < 32 {
 		return errors.New("config: UNSUBSCRIBE_SECRET deve ter ao menos 32 caracteres (obrigatório em production)")

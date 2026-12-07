@@ -116,6 +116,27 @@ jobs:
           curl -fsS -X POST "$link" | grep -q 'Descadastro concluído'
           test "$(curl -s -o /dev/null -w '%{http_code}' -X POST "${link%???}AAA")" = 400
           curl -fsS localhost:8090/v1/messages -H "$H" -H "$J" -d '{"channel":"email","recipient":"cliente-42","template":"aviso","data":{}}' | jq -e '.status == "suppressed"'
+      - name: WhatsApp com o driver fake (template aprovado, fila e caixa de saída)
+        run: |
+          set -euo pipefail
+          H='Authorization: Bearer nt_dev_matheus_123'
+          J='content-type: application/json'
+          curl -fsS -X PUT localhost:8090/v1/templates/revisao-wa -H "$H" -H "$J" \
+            -d '{"whatsapp":{"name":"lembrete_revisao","language":"pt_BR","params":["{{.nome}}","{{.placa}}"]}}' | jq -e '.whatsapp.name == "lembrete_revisao"'
+          test "$(curl -s -o /dev/null -w '%{http_code}' -X PUT localhost:8090/v1/recipients/sem-fone -H "$H" -H "$J" -d '{"email":"c@exemplo.com"}')" = 201
+          test "$(curl -s -o err.json -w '%{http_code}' localhost:8090/v1/messages -H "$H" -H "$J" -d '{"channel":"whatsapp","recipient":"sem-fone","template":"revisao-wa","data":{"nome":"C","placa":"X"}}')" = 422
+          jq -e '.code == "recipient_without_phone"' err.json
+          id=$(curl -fsS localhost:8090/v1/messages -H "$H" -H "$J" \
+            -d '{"channel":"whatsapp","to":"+55 (11) 98765-4321","template":"revisao-wa","data":{"nome":"Ana","placa":"ABC1D23"}}' | jq -r .id)
+          for _ in $(seq 1 60); do
+            [ "$(curl -fsS "localhost:8090/v1/messages/$id" -H "$H" | jq -r .status)" = sent ] && break
+            sleep 0.5
+          done
+          curl -fsS localhost:8090/v1/dev/outbox -H "$H" | tee out.json
+          jq -e --arg id "$id" '.data[0] | .message_id == $id and .to == "+5511987654321" and .template == "lembrete_revisao" and .params == ["Ana","ABC1D23"]' out.json
+          curl -fsS -X PUT localhost:8090/v1/channels/whatsapp -H "$H" -H "$J" -d '{"phone_number_id":"106540352242922","access_token":"EAAG-token-de-teste-0123456789"}' | tee conta.json
+          ! grep -q EAAG conta.json
+          test "$(docker compose exec -T db psql -U notifica -d notifica -tAc "select count(*) from whatsapp_accounts where token_sealed like '%EAAG%'")" = 0
       - name: Reinício mantém o seed idempotente
         run: |
           docker compose restart api

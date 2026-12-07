@@ -30,12 +30,22 @@ func (s *Store) SaveTemplate(ctx context.Context, clientID string, t templates.T
 			return err
 		}
 		created = true
+		var wa templates.WhatsApp
+		if t.WhatsApp != nil {
+			wa = *t.WhatsApp
+		}
+		waParams := wa.Params
+		if waParams == nil {
+			waParams = []string{}
+		}
+		var row waRow
+		defer func() { row.apply(&saved) }()
 		return tx.QueryRow(ctx,
-			`INSERT INTO templates (client_id, name, version, subject, body_text, body_html)
-			 VALUES ($1, $2, $3, $4, $5, $6)
-			 RETURNING name, version, subject, body_text, body_html, created_at`,
-			clientID, t.Name, latest.Version+1, t.Subject, t.Text, t.HTML,
-		).Scan(&saved.Name, &saved.Version, &saved.Subject, &saved.Text, &saved.HTML, &saved.CreatedAt)
+			`INSERT INTO templates (client_id, name, version, subject, body_text, body_html, wa_name, wa_language, wa_params)
+			 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+			 RETURNING `+templateColumns,
+			clientID, t.Name, latest.Version+1, t.Subject, t.Text, t.HTML, wa.Name, wa.Language, waParams,
+		).Scan(templateDest(&saved, &row)...)
 	})
 	if err != nil {
 		return templates.Template{}, false, fmt.Errorf("store: salvar template: %w", err)
@@ -54,11 +64,13 @@ type querier interface {
 
 func latestTemplate(ctx context.Context, q querier, clientID, name string) (templates.Template, error) {
 	var t templates.Template
+	var row waRow
 	err := q.QueryRow(ctx,
-		`SELECT name, version, subject, body_text, body_html, created_at FROM templates
+		`SELECT `+templateColumns+` FROM templates
 		 WHERE client_id = $1 AND name = $2 ORDER BY version DESC LIMIT 1`,
 		clientID, name,
-	).Scan(&t.Name, &t.Version, &t.Subject, &t.Text, &t.HTML, &t.CreatedAt)
+	).Scan(templateDest(&t, &row)...)
+	row.apply(&t)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return templates.Template{}, templates.ErrNotFound
 	}
@@ -68,13 +80,34 @@ func latestTemplate(ctx context.Context, q querier, clientID, name string) (temp
 	return t, nil
 }
 
+const templateColumns = `name, version, subject, body_text, body_html, wa_name, wa_language, wa_params, created_at`
+
+// waRow recebe as colunas wa_* e vira Template.WhatsApp (nil quando o template não tem a parte do WhatsApp).
+type waRow struct {
+	name, language string
+	params         []string
+}
+
+func (r waRow) apply(t *templates.Template) {
+	if r.name == "" {
+		t.WhatsApp = nil
+		return
+	}
+	t.WhatsApp = &templates.WhatsApp{Name: r.name, Language: r.language, Params: r.params}
+}
+
+func templateDest(t *templates.Template, r *waRow) []any {
+	return []any{&t.Name, &t.Version, &t.Subject, &t.Text, &t.HTML, &r.name, &r.language, &r.params, &t.CreatedAt}
+}
+
 const messageColumns = `id::text, client_id::text, channel, recipient, template_name, template_version, data,
-	status, error, coalesce(dedupe_key, ''), send_at, attempts, coalesce(recipient_external_id, ''), created_at, sent_at`
+	status, error, coalesce(dedupe_key, ''), send_at, attempts, coalesce(recipient_external_id, ''),
+	coalesce(provider_message_id, ''), created_at, sent_at`
 
 func scanMessage(row pgx.Row) (messages.Message, error) {
 	var m messages.Message
 	err := row.Scan(&m.ID, &m.ClientID, &m.Channel, &m.Recipient, &m.Template, &m.TemplateVersion,
-		&m.Data, &m.Status, &m.Error, &m.DedupeKey, &m.SendAt, &m.Attempts, &m.RecipientID, &m.CreatedAt, &m.SentAt)
+		&m.Data, &m.Status, &m.Error, &m.DedupeKey, &m.SendAt, &m.Attempts, &m.RecipientID, &m.ProviderID, &m.CreatedAt, &m.SentAt)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return messages.Message{}, messages.ErrNotFound
 	}
@@ -133,14 +166,16 @@ func (s *Store) InsertMessage(ctx context.Context, m messages.Message, enqueue E
 func (s *Store) Delivery(ctx context.Context, id string) (messages.Message, templates.Template, error) {
 	var t templates.Template
 	var m messages.Message
+	var row waRow
 	err := s.Pool.QueryRow(ctx,
 		`SELECT m.id::text, m.client_id::text, m.channel, m.recipient, m.data, m.status,
-		        t.name, t.version, t.subject, t.body_text, t.body_html
+		        t.name, t.version, t.subject, t.body_text, t.body_html, t.wa_name, t.wa_language, t.wa_params
 		 FROM messages m JOIN templates t
 		   ON t.client_id = m.client_id AND t.name = m.template_name AND t.version = m.template_version
 		 WHERE m.id = $1`, id,
 	).Scan(&m.ID, &m.ClientID, &m.Channel, &m.Recipient, &m.Data, &m.Status,
-		&t.Name, &t.Version, &t.Subject, &t.Text, &t.HTML)
+		&t.Name, &t.Version, &t.Subject, &t.Text, &t.HTML, &row.name, &row.language, &row.params)
+	row.apply(&t)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return messages.Message{}, templates.Template{}, messages.ErrNotFound
 	}

@@ -25,6 +25,7 @@ import (
 	"github.com/Matheus-Henrique-Santos/notifica-api/internal/optout"
 	"github.com/Matheus-Henrique-Santos/notifica-api/internal/queue"
 	"github.com/Matheus-Henrique-Santos/notifica-api/internal/store"
+	"github.com/Matheus-Henrique-Santos/notifica-api/internal/whatsapp"
 )
 
 func main() {
@@ -94,11 +95,27 @@ func serve(log *slog.Logger) error {
 		log.Info("cliente de desenvolvimento pronto", "nome", "Matheus", "chave", config.DevKey, "criado_agora", criou)
 	}
 
+	var sealer *whatsapp.Sealer
+	if cfg.WhatsAppTokenKey != "" {
+		if sealer, err = whatsapp.NewSealer(cfg.WhatsAppTokenKey); err != nil {
+			return err
+		}
+	}
+	var wa queue.WhatsAppSender = queue.FakeWhatsApp{Accounts: s}
+	if cfg.WhatsAppDriver == "cloud" {
+		cloud, err := whatsapp.NewCloud(cfg.WhatsAppGraphURL, cfg.WhatsAppGraphVersion)
+		if err != nil {
+			return err
+		}
+		wa = queue.CloudWhatsApp{Accounts: s, Sealer: sealer, Cloud: cloud}
+	}
+	log.Info("canal WhatsApp", "driver", cfg.WhatsAppDriver, "credenciais", sealer != nil)
+
 	q, err := queue.New(s, mailer.SMTP{
 		Host: cfg.SMTPHost, Port: cfg.SMTPPort,
 		Username: cfg.SMTPUsername, Password: cfg.SMTPPassword,
 		Timeout: 10 * time.Second,
-	}, cfg.MailFrom, log, queue.Options{})
+	}, cfg.MailFrom, log, queue.Options{WhatsApp: wa})
 	if err != nil {
 		return err
 	}
@@ -124,6 +141,10 @@ func serve(log *slog.Logger) error {
 			Log:     log,
 			OptOut:  optout.NewSigner(cfg.UnsubscribeSecret),
 			BaseURL: cfg.PublicBaseURL,
+			WhatsApp: httpapi.WhatsAppDeps{
+				Store: s, Sealer: sealer,
+				DevOutbox: cfg.WhatsAppDriver == "fake" && cfg.AppEnv != "production",
+			},
 		}),
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       15 * time.Second,

@@ -48,6 +48,10 @@ services:
       MAIL_FROM: "notifica-api <nao-responda@notifica.test>"
       PUBLIC_BASE_URL: ${PUBLIC_BASE_URL:-http://localhost:8090}
       UNSUBSCRIBE_SECRET: ${UNSUBSCRIBE_SECRET:-}
+      # WhatsApp: vazio = fake fora de production (caixa de saída em GET /v1/dev/outbox) e cloud em production.
+      WHATSAPP_DRIVER: ${WHATSAPP_DRIVER:-}
+      WHATSAPP_GRAPH_VERSION: ${WHATSAPP_GRAPH_VERSION:-v23.0}
+      WHATSAPP_TOKEN_KEY: ${WHATSAPP_TOKEN_KEY:-}
     ports:
       - "127.0.0.1:${APP_PORT:-8090}:8090"
     healthcheck:

@@ -15,6 +15,7 @@ import (
 	"github.com/Matheus-Henrique-Santos/notifica-api/internal/optout"
 	"github.com/Matheus-Henrique-Santos/notifica-api/internal/recipients"
 	"github.com/Matheus-Henrique-Santos/notifica-api/internal/templates"
+	"github.com/Matheus-Henrique-Santos/notifica-api/internal/whatsapp"
 )
 
 const maxBody = 256 << 10
@@ -56,22 +57,24 @@ func decodeBytes(w http.ResponseWriter, body []byte, dst any) bool {
 }
 
 type templateRequest struct {
-	Subject string `json:"subject"`
-	Text    string `json:"text"`
-	HTML    string `json:"html"`
+	Subject  string              `json:"subject"`
+	Text     string              `json:"text"`
+	HTML     string              `json:"html"`
+	WhatsApp *templates.WhatsApp `json:"whatsapp"`
 }
 
 type templateResponse struct {
-	Name      string    `json:"name"`
-	Version   int       `json:"version"`
-	Subject   string    `json:"subject"`
-	Text      string    `json:"text"`
-	HTML      string    `json:"html,omitempty"`
-	CreatedAt time.Time `json:"createdAt"`
+	Name      string              `json:"name"`
+	Version   int                 `json:"version"`
+	Subject   string              `json:"subject"`
+	Text      string              `json:"text"`
+	HTML      string              `json:"html,omitempty"`
+	WhatsApp  *templates.WhatsApp `json:"whatsapp,omitempty"`
+	CreatedAt time.Time           `json:"createdAt"`
 }
 
 func toTemplateResponse(t templates.Template) templateResponse {
-	return templateResponse{Name: t.Name, Version: t.Version, Subject: t.Subject, Text: t.Text, HTML: t.HTML, CreatedAt: t.CreatedAt}
+	return templateResponse{Name: t.Name, Version: t.Version, Subject: t.Subject, Text: t.Text, HTML: t.HTML, WhatsApp: t.WhatsApp, CreatedAt: t.CreatedAt}
 }
 
 // putTemplate cria uma versão nova quando o conteúdo muda (201) e é idempotente
@@ -82,7 +85,7 @@ func (s *server) putTemplate(w http.ResponseWriter, r *http.Request) {
 	if !decode(w, r, &req) {
 		return
 	}
-	t := templates.Template{Name: r.PathValue("name"), Subject: req.Subject, Text: req.Text, HTML: req.HTML}
+	t := templates.Template{Name: r.PathValue("name"), Subject: req.Subject, Text: req.Text, HTML: req.HTML, WhatsApp: req.WhatsApp}
 	if err := templates.Validate(t); err != nil {
 		writeProblem(w, http.StatusUnprocessableEntity, "invalid_template", err.Error())
 		return
@@ -166,15 +169,16 @@ func (s *server) postMessage(w http.ResponseWriter, r *http.Request) {
 		writeProblem(w, http.StatusUnprocessableEntity, "invalid_dedupe_key", "dedupe_key (ou Idempotency-Key) deve ter até 128 caracteres")
 		return
 	}
-	if req.Channel != messages.ChannelEmail {
-		writeProblem(w, http.StatusUnprocessableEntity, "unsupported_channel", `canais aceitos: "email"`)
+	if req.Channel != messages.ChannelEmail && req.Channel != messages.ChannelWhatsApp {
+		writeProblem(w, http.StatusUnprocessableEntity, "unsupported_channel", `canais aceitos: "email", "whatsapp"`)
 		return
 	}
+	whats := req.Channel == messages.ChannelWhatsApp
 	var dest *recipients.Recipient
 	address := ""
 	switch {
 	case (req.To == "") == (req.Recipient == ""):
-		writeProblem(w, http.StatusUnprocessableEntity, "invalid_recipient", "informe to (e-mail) ou recipient (external_id cadastrado), um dos dois")
+		writeProblem(w, http.StatusUnprocessableEntity, "invalid_recipient", "informe to (e-mail ou telefone E.164) ou recipient (external_id cadastrado), um dos dois")
 		return
 	case req.Recipient != "":
 		rec, err := s.store.Recipient(r.Context(), c.ID, req.Recipient)
@@ -186,11 +190,25 @@ func (s *server) postMessage(w http.ResponseWriter, r *http.Request) {
 			s.internal(w, "ler destinatário", err)
 			return
 		}
-		if rec.Email == "" {
+		switch {
+		case whats && rec.Phone == "":
+			writeProblem(w, http.StatusUnprocessableEntity, "recipient_without_phone", "o destinatário não tem telefone cadastrado")
+			return
+		case !whats && rec.Email == "":
 			writeProblem(w, http.StatusUnprocessableEntity, "recipient_without_email", "o destinatário não tem e-mail cadastrado")
 			return
 		}
 		dest, address = &rec, rec.Email
+		if whats {
+			address = rec.Phone
+		}
+	case whats:
+		phone, err := whatsapp.NormalizePhone(req.To)
+		if err != nil {
+			writeProblem(w, http.StatusUnprocessableEntity, "invalid_recipient", "telefone do destinatário inválido (E.164, ex.: +5511987654321)")
+			return
+		}
+		address = phone
 	default:
 		to, err := mail.ParseAddress(strings.TrimSpace(req.To))
 		if err != nil || strings.ContainsAny(to.Address, "\r\n") {
@@ -227,7 +245,21 @@ func (s *server) postMessage(w http.ResponseWriter, r *http.Request) {
 			s.optout.Token(optout.Target{ClientID: c.ID, ExternalID: dest.ExternalID, Channel: req.Channel})
 		req.Data = data
 	}
-	if _, err := templates.Render(t, req.Data); err != nil {
+	if whats && t.WhatsApp == nil {
+		writeProblem(w, http.StatusUnprocessableEntity, "template_without_whatsapp", "o template "+t.Name+" não tem a parte whatsapp")
+		return
+	}
+	if !whats && !t.HasEmail() {
+		writeProblem(w, http.StatusUnprocessableEntity, "template_without_email", "o template "+t.Name+" não tem conteúdo de e-mail")
+		return
+	}
+	var renderErr error
+	if whats {
+		_, renderErr = templates.RenderWhatsApp(t, req.Data)
+	} else {
+		_, renderErr = templates.Render(t, req.Data)
+	}
+	if err := renderErr; err != nil {
 		code := "render_error"
 		if errors.Is(err, templates.ErrMissingVariable) {
 			code = "missing_variable"
@@ -237,7 +269,7 @@ func (s *server) postMessage(w http.ResponseWriter, r *http.Request) {
 	}
 
 	msg := messages.Message{
-		ClientID: c.ID, Channel: messages.ChannelEmail, Recipient: address,
+		ClientID: c.ID, Channel: req.Channel, Recipient: address,
 		Template: t.Name, TemplateVersion: t.Version, Data: req.Data,
 		DedupeKey: req.DedupeKey, SendAt: req.SendAt, Status: messages.StatusQueued,
 	}

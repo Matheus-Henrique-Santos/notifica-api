@@ -24,7 +24,7 @@ Nasceu de uma necessidade repetida nos meus projetos: lembretes de agendamento d
 - [x] **B** — e-mail (SMTP; Mailpit no dev) e templates versionados por cliente (envio síncrono até a fase C)
 - [x] **C** — fila no PostgreSQL (River), tentativas com backoff, deduplicação por chave, agendamento (`send_at`)
 - [x] **D** — preferências do destinatário, opt-out por link e horário de silêncio
-- [ ] **E** — WhatsApp Cloud API e Web Push (VAPID)
+- [x] **E** — WhatsApp Cloud API (template aprovado, token cifrado, driver fake no dev); Web Push (VAPID) fica para depois
 - [ ] **F** — webhooks de status assinados com HMAC-SHA256
 - [ ] **G** — OpenAPI 3.1, SDK TypeScript e pacote Laravel
 - [ ] **H** — revisão de ponta a ponta (domínio, segurança e documentação)
@@ -39,12 +39,15 @@ Todas as rotas `/v1` exigem `Authorization: Bearer nt_…`. Cada cliente só enx
 | GET | `/v1/me` | qualquer | `200 {"id","name","scopes"}` — quem é o cliente da chave |
 | PUT | `/v1/templates/{nome}` | `messages:write` | `201` versão nova · `200` conteúdo igual ao da última (idempotente) · `422 invalid_template` |
 | GET | `/v1/templates/{nome}` | `messages:read` | `200` última versão · `404` |
-| POST | `/v1/messages` | `messages:write` | `202 {"id","status":"queued",…}` + `Location` · `200` + `Idempotent-Replayed: true` se a `dedupe_key` já foi usada · `200 suppressed` se o destinatário desligou o canal · `422` (`unsupported_channel`, `invalid_recipient`, `unknown_recipient`, `recipient_without_email`, `unknown_template`, `missing_variable`, `invalid_send_at`, `invalid_dedupe_key`) |
+| POST | `/v1/messages` | `messages:write` | `202 {"id","status":"queued",…}` + `Location` · `200` + `Idempotent-Replayed: true` se a `dedupe_key` já foi usada · `200 suppressed` se o destinatário desligou o canal · `422` (`unsupported_channel`, `invalid_recipient`, `unknown_recipient`, `recipient_without_email`, `recipient_without_phone`, `unknown_template`, `template_without_whatsapp`, `template_without_email`, `missing_variable`, `invalid_send_at`, `invalid_dedupe_key`) |
 | PUT | `/v1/recipients/{external_id}` | `messages:write` | `201` criado · `200` atualizado — `{"email","phone" (E.164),"timezone" (IANA, padrão America/Sao_Paulo)}` · `422 invalid_recipient` |
 | GET | `/v1/recipients/{external_id}` | `messages:read` | `200` contatos, `channels` e `quiet_hours` · `404` |
 | POST | `/v1/recipients/{external_id}/preferences` | `messages:write` | `200` — altera só o que vier: `{"channels":{"email":false},"quiet_hours":{"start":"22:00","end":"07:00"}}` (`null` desliga a janela) · `422 invalid_quiet_hours` |
 | GET/POST | `/v1/unsubscribe/{token}` | pública (token assinado) | GET mostra a confirmação; POST desliga o canal · `400` link adulterado |
 | GET | `/v1/messages/{id}` | `messages:read` | `200` com `status` (`queued`/`sent`/`failed`), `attempts`, `error` (último), `sendAt`, `sentAt` · `404` |
+| PUT | `/v1/channels/whatsapp` | `admin` | `200 {"phone_number_id","configured":true}` — `{"phone_number_id","access_token"}` da Meta; o token é cifrado e nunca volta · `422` · `503 whatsapp_unavailable` sem `WHATSAPP_TOKEN_KEY` |
+| GET | `/v1/channels/whatsapp` | `messages:read` | `200 {"phone_number_id","configured"}` |
+| GET | `/v1/dev/outbox` | `messages:read` | só com o driver fake fora de produção: `200 {"data":[{"message_id","to","template","language","params"}]}` |
 
 Erros seguem a RFC 9457, sempre com `code`:
 
@@ -96,6 +99,23 @@ curl http://localhost:8090/v1/messages -H "$H" -H 'content-type: application/jso
 - **Horário de silêncio** (no fuso do destinatário; pode cruzar a meia-noite) → o envio é adiado para o fim da janela e `sendAt` mostra quando sai.
 - **Descadastro sem login**: com `recipient`, o template ganha a variável `{{.UnsubscribeURL}}` — link assinado com HMAC-SHA256 (`UNSUBSCRIBE_SECRET`, obrigatório em produção) que vale só para aquele destinatário e canal. Abrir o link mostra uma confirmação (antivírus que abrem links sozinhos não descadastram ninguém); o botão — ou um `POST` no mesmo link, como no List-Unsubscribe-Post — desliga o canal.
 - `PUBLIC_BASE_URL` define o endereço usado no link (padrão `http://localhost:8090`).
+
+### WhatsApp (Cloud API da Meta)
+
+Fora da janela de 24 h de conversa a Meta só aceita **templates aprovados**, então o template do notifica aponta para um deles; os parâmetros do corpo (`{{1}}`, `{{2}}`…) são renderizados com os `data` da mensagem:
+
+```bash
+curl -X PUT localhost:8090/v1/templates/revisao -H "$H" -H 'content-type: application/json' -d '{
+  "subject": "Revisão do {{.placa}}", "text": "Olá, {{.nome}}",
+  "whatsapp": {"name": "lembrete_revisao", "language": "pt_BR", "params": ["{{.nome}}", "{{.placa}}"]}}'
+curl localhost:8090/v1/messages -H "$H" -H 'content-type: application/json' \
+  -d '{"channel":"whatsapp","to":"+5511987654321","template":"revisao","data":{"nome":"Ana","placa":"ABC1D23"}}'
+```
+
+- O mesmo template pode ter e-mail e WhatsApp; `channel` escolhe qual parte vai. Com `recipient`, usa o `phone` cadastrado (E.164; números do Brasil conferem DDD e 9º dígito).
+- Credenciais por cliente em `PUT /v1/channels/whatsapp` (escopo `admin`): o token é cifrado com AES-256-GCM (`WHATSAPP_TOKEN_KEY`, com o id do cliente como dado associado) e só é aberto na hora do envio; nunca aparece em resposta nem em log.
+- Recusas definitivas da Meta (ex.: `131026` número sem WhatsApp, template inexistente, token inválido) viram `failed` na hora, sem nova tentativa; `429`, `5xx` e limites de taxa tentam de novo com backoff. O `wamid` da Meta fica guardado na mensagem.
+- No PC e no CI o driver é **fake** (`WHATSAPP_DRIVER=fake`, recusado em produção): nada sai para a Meta e os envios aparecem em `GET /v1/dev/outbox`.
 
 ### Criar a chave de um sistema cliente
 
@@ -150,6 +170,9 @@ A chave de desenvolvimento só é criada com `DEV_SEED=true`; com `APP_ENV=produ
 | `SMTP_HOST` / `SMTP_PORT` | `localhost` / `1025` | servidor SMTP |
 | `SMTP_USERNAME` / `SMTP_PASSWORD` | vazios | com usuário, o envio exige STARTTLS |
 | `MAIL_FROM` | `notifica-api <nao-responda@notifica.test>` | remetente |
+| `WHATSAPP_DRIVER` | `cloud` em production, `fake` fora | `fake` grava em `GET /v1/dev/outbox` (recusado em production) |
+| `WHATSAPP_TOKEN_KEY` | vazia (chave dev fora de production) | 32 bytes em base64 (`openssl rand -base64 32`) que cifram os tokens dos clientes |
+| `WHATSAPP_GRAPH_VERSION` / `WHATSAPP_GRAPH_URL` | `v23.0` / `https://graph.facebook.com` | versão e endereço da Graph API |
 
 ## Desenvolvimento
 

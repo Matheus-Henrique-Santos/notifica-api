@@ -60,17 +60,20 @@ type Deps struct {
 	// OptOut assina os links de descadastro; BaseURL é a URL pública do serviço.
 	OptOut  optout.Signer
 	BaseURL string
+	// WhatsApp liga a configuração do canal por cliente (Store nil = rotas fora).
+	WhatsApp WhatsAppDeps
 }
 
 type server struct {
-	clients ClientStore
-	store   Store
-	queue   Enqueuer
-	db      Pinger
-	log     *slog.Logger
-	now     func() time.Time
-	optout  optout.Signer
-	baseURL string
+	clients  ClientStore
+	store    Store
+	queue    Enqueuer
+	db       Pinger
+	log      *slog.Logger
+	now      func() time.Time
+	optout   optout.Signer
+	baseURL  string
+	whatsapp WhatsAppDeps
 }
 
 type ctxKey struct{}
@@ -78,7 +81,7 @@ type ctxKey struct{}
 // New monta o handler com as rotas públicas e as autenticadas em /v1/.
 func New(d Deps) http.Handler {
 	s := &server{clients: d.Store, store: d.Store, queue: d.Queue, db: d.DB, log: d.Log, now: d.Now,
-		optout: d.OptOut, baseURL: strings.TrimRight(d.BaseURL, "/")}
+		optout: d.OptOut, baseURL: strings.TrimRight(d.BaseURL, "/"), whatsapp: d.WhatsApp}
 	if s.now == nil {
 		s.now = time.Now
 	}
@@ -92,6 +95,14 @@ func New(d Deps) http.Handler {
 	v1.Handle("PUT /v1/recipients/{external_id}", RequireScope(clients.ScopeMessagesWrite, http.HandlerFunc(s.putRecipient)))
 	v1.Handle("GET /v1/recipients/{external_id}", RequireScope(clients.ScopeMessagesRead, http.HandlerFunc(s.getRecipient)))
 	v1.Handle("POST /v1/recipients/{external_id}/preferences", RequireScope(clients.ScopeMessagesWrite, http.HandlerFunc(s.postPreferences)))
+	if d.WhatsApp.Store != nil {
+		// Credenciais do canal: só admin (o token dá acesso ao número na Meta).
+		v1.Handle("PUT /v1/channels/whatsapp", RequireScope(clients.ScopeAdmin, http.HandlerFunc(s.putWhatsAppAccount)))
+		v1.Handle("GET /v1/channels/whatsapp", RequireScope(clients.ScopeMessagesRead, http.HandlerFunc(s.getWhatsAppAccount)))
+		if d.WhatsApp.DevOutbox {
+			v1.Handle("GET /v1/dev/outbox", RequireScope(clients.ScopeMessagesRead, http.HandlerFunc(s.devOutbox)))
+		}
+	}
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /health", s.health)

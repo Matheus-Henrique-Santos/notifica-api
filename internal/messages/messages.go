@@ -15,8 +15,11 @@ const (
 	StatusSuppressed = "suppressed"
 )
 
-// ChannelEmail é o único canal por enquanto (WhatsApp e push entram na fase E).
-const ChannelEmail = "email"
+// Canais de envio.
+const (
+	ChannelEmail    = "email"
+	ChannelWhatsApp = "whatsapp"
+)
 
 // ErrNotFound indica mensagem inexistente ou de outro cliente.
 var ErrNotFound = errors.New("messages: não encontrada")
@@ -26,7 +29,7 @@ type Message struct {
 	ID              string
 	ClientID        string
 	Channel         string
-	Recipient       string // endereço efetivo (e-mail)
+	Recipient       string // endereço efetivo (e-mail ou telefone E.164)
 	RecipientID     string // external_id do destinatário cadastrado, se usado
 	Template        string
 	TemplateVersion int
@@ -36,6 +39,7 @@ type Message struct {
 	DedupeKey       string     // opcional; única por cliente
 	SendAt          *time.Time // agendamento; nil = o quanto antes
 	Attempts        int
+	ProviderID      string // id da mensagem no provedor (wamid do WhatsApp)
 	CreatedAt       time.Time
 	SentAt          *time.Time
 }

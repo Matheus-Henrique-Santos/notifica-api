@@ -19,6 +19,7 @@ import (
 	"github.com/Matheus-Henrique-Santos/notifica-api/internal/messages"
 	"github.com/Matheus-Henrique-Santos/notifica-api/internal/store"
 	"github.com/Matheus-Henrique-Santos/notifica-api/internal/templates"
+	"github.com/Matheus-Henrique-Santos/notifica-api/internal/whatsapp"
 )
 
 // DefaultMaxAttempts é o total de tentativas de envio antes de a mensagem virar failed.
@@ -40,6 +41,8 @@ type Options struct {
 	// RetryBase, se > 0, troca o backoff padrão do River (attempt^4 s) por
 	// RetryBase × attempt² — usado nos testes para não esperar minutos.
 	RetryBase time.Duration
+	// WhatsApp envia o canal whatsapp; nil = mensagens desse canal falham sem nova tentativa.
+	WhatsApp WhatsAppSender
 }
 
 // Queue grava e processa os envios.
@@ -58,7 +61,7 @@ func New(s *store.Store, mail mailer.Sender, from string, log *slog.Logger, o Op
 		o.MaxAttempts = DefaultMaxAttempts
 	}
 	workers := river.NewWorkers()
-	if err := river.AddWorkerSafely(workers, &sendWorker{store: s, mail: mail, from: from, log: log}); err != nil {
+	if err := river.AddWorkerSafely(workers, &sendWorker{store: s, mail: mail, from: from, log: log, whatsapp: o.WhatsApp}); err != nil {
 		return nil, err
 	}
 	cfg := &river.Config{
@@ -98,10 +101,41 @@ func (q *Queue) Enqueue(ctx context.Context, m messages.Message) (messages.Messa
 
 type sendWorker struct {
 	river.WorkerDefaults[SendArgs]
-	store *store.Store
-	mail  mailer.Sender
-	from  string
-	log   *slog.Logger
+	store    *store.Store
+	mail     mailer.Sender
+	from     string
+	log      *slog.Logger
+	whatsapp WhatsAppSender
+}
+
+// prepare renderiza a mensagem do canal e devolve o envio pronto para disparar.
+func (w *sendWorker) prepare(m messages.Message, t templates.Template) (func(context.Context) error, error) {
+	switch m.Channel {
+	case messages.ChannelWhatsApp:
+		if w.whatsapp == nil {
+			return nil, errors.New("canal whatsapp desligado neste servidor")
+		}
+		params, err := templates.RenderWhatsApp(t, m.Data)
+		if err != nil {
+			return nil, err
+		}
+		msg := whatsapp.Message{To: m.Recipient, Template: t.WhatsApp.Name, Language: t.WhatsApp.Language, Params: params}
+		return func(ctx context.Context) error {
+			id, err := w.whatsapp.Send(ctx, m.ClientID, m.ID, msg)
+			if err != nil {
+				return err
+			}
+			return w.store.SetProviderID(ctx, m.ID, id)
+		}, nil
+	default:
+		r, err := templates.Render(t, m.Data)
+		if err != nil {
+			return nil, err
+		}
+		return func(ctx context.Context) error {
+			return w.mail.Send(ctx, mailer.Email{From: w.from, To: m.Recipient, Subject: r.Subject, Text: r.Text, HTML: r.HTML})
+		}, nil
+	}
 }
 
 // Timeout de um envio (o SMTP já tem o seu; este é o teto do job).
@@ -119,16 +153,24 @@ func (w *sendWorker) Work(ctx context.Context, job *river.Job[SendArgs]) error {
 		return nil // já finalizada (entrega repetida do job): não envia de novo
 	}
 	// Renderiza a versão gravada no pedido, não a mais nova do template.
-	r, err := templates.Render(t, m.Data)
+	send, err := w.prepare(m, t)
 	if err != nil {
 		if rerr := w.store.RecordAttempt(ctx, m.ID, messages.StatusFailed, err.Error(), job.Attempt); rerr != nil {
 			return rerr
 		}
 		return river.JobCancel(err)
 	}
-	sendErr := w.mail.Send(ctx, mailer.Email{From: w.from, To: m.Recipient, Subject: r.Subject, Text: r.Text, HTML: r.HTML})
+	sendErr := send(ctx)
 	if sendErr == nil {
 		return w.store.RecordAttempt(ctx, m.ID, messages.StatusSent, "", job.Attempt)
+	}
+	if whatsapp.IsPermanent(sendErr) {
+		// Recusa definitiva da Meta (número sem WhatsApp, template inexistente…): não adianta repetir.
+		w.log.Warn("envio recusado", "message", m.ID, "err", sendErr)
+		if err := w.store.RecordAttempt(context.WithoutCancel(ctx), m.ID, messages.StatusFailed, sendErr.Error(), job.Attempt); err != nil {
+			return errors.Join(sendErr, err)
+		}
+		return river.JobCancel(sendErr)
 	}
 	status := messages.StatusQueued
 	if job.Attempt >= job.MaxAttempts {
