@@ -25,6 +25,7 @@ import (
 	"github.com/Matheus-Henrique-Santos/notifica-api/internal/optout"
 	"github.com/Matheus-Henrique-Santos/notifica-api/internal/queue"
 	"github.com/Matheus-Henrique-Santos/notifica-api/internal/store"
+	"github.com/Matheus-Henrique-Santos/notifica-api/internal/webhooks"
 	"github.com/Matheus-Henrique-Santos/notifica-api/internal/whatsapp"
 )
 
@@ -109,13 +110,18 @@ func serve(log *slog.Logger) error {
 		}
 		wa = queue.CloudWhatsApp{Accounts: s, Sealer: sealer, Cloud: cloud}
 	}
-	log.Info("canal WhatsApp", "driver", cfg.WhatsAppDriver, "credenciais", sealer != nil)
+	log.Info("canal WhatsApp", "driver", cfg.WhatsAppDriver, "credenciais", sealer != nil,
+		"callback_de_status", cfg.WhatsAppAppSecret != "")
+	log.Info("webhooks", "rede_interna_permitida", cfg.WebhookAllowPrivate)
 
 	q, err := queue.New(s, mailer.SMTP{
 		Host: cfg.SMTPHost, Port: cfg.SMTPPort,
 		Username: cfg.SMTPUsername, Password: cfg.SMTPPassword,
 		Timeout: 10 * time.Second,
-	}, cfg.MailFrom, log, queue.Options{WhatsApp: wa})
+	}, cfg.MailFrom, log, queue.Options{
+		WhatsApp:    wa,
+		WebhookHTTP: webhooks.NewHTTPClient(cfg.WebhookAllowPrivate, 10*time.Second),
+	})
 	if err != nil {
 		return err
 	}
@@ -144,6 +150,10 @@ func serve(log *slog.Logger) error {
 			WhatsApp: httpapi.WhatsAppDeps{
 				Store: s, Sealer: sealer,
 				DevOutbox: cfg.WhatsAppDriver == "fake" && cfg.AppEnv != "production",
+			},
+			Webhooks: httpapi.WebhookDeps{
+				Store: s, AllowPrivate: cfg.WebhookAllowPrivate,
+				Meta: s, AppSecret: cfg.WhatsAppAppSecret, VerifyToken: cfg.WhatsAppVerifyToken,
 			},
 		}),
 		ReadHeaderTimeout: 5 * time.Second,

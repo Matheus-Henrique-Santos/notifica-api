@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net/http"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -19,6 +20,7 @@ import (
 	"github.com/Matheus-Henrique-Santos/notifica-api/internal/messages"
 	"github.com/Matheus-Henrique-Santos/notifica-api/internal/store"
 	"github.com/Matheus-Henrique-Santos/notifica-api/internal/templates"
+	"github.com/Matheus-Henrique-Santos/notifica-api/internal/webhooks"
 	"github.com/Matheus-Henrique-Santos/notifica-api/internal/whatsapp"
 )
 
@@ -43,6 +45,8 @@ type Options struct {
 	RetryBase time.Duration
 	// WhatsApp envia o canal whatsapp; nil = mensagens desse canal falham sem nova tentativa.
 	WhatsApp WhatsAppSender
+	// WebhookHTTP entrega os webhooks; nil = cliente de produção (recusa IP privado).
+	WebhookHTTP *http.Client
 }
 
 // Queue grava e processa os envios.
@@ -64,6 +68,12 @@ func New(s *store.Store, mail mailer.Sender, from string, log *slog.Logger, o Op
 	if err := river.AddWorkerSafely(workers, &sendWorker{store: s, mail: mail, from: from, log: log, whatsapp: o.WhatsApp}); err != nil {
 		return nil, err
 	}
+	if o.WebhookHTTP == nil {
+		o.WebhookHTTP = webhooks.NewHTTPClient(false, 10*time.Second)
+	}
+	if err := river.AddWorkerSafely(workers, &webhookWorker{store: s, http: o.WebhookHTTP, log: log}); err != nil {
+		return nil, err
+	}
 	cfg := &river.Config{
 		Queues:      map[string]river.QueueConfig{river.QueueDefault: {MaxWorkers: o.Workers}},
 		Workers:     workers,
@@ -77,6 +87,8 @@ func New(s *store.Store, mail mailer.Sender, from string, log *slog.Logger, o Op
 	if err != nil {
 		return nil, fmt.Errorf("queue: criar cliente River: %w", err)
 	}
+	// Eventos de status geram entregas de webhook na mesma transação; o job sai junto.
+	s.SetDeliveryScheduler(scheduleWebhooks(c))
 	return &Queue{store: s, client: c, max: o.MaxAttempts}, nil
 }
 

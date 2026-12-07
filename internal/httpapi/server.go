@@ -62,6 +62,8 @@ type Deps struct {
 	BaseURL string
 	// WhatsApp liga a configuração do canal por cliente (Store nil = rotas fora).
 	WhatsApp WhatsAppDeps
+	// Webhooks liga as inscrições de status e o callback da Meta (Store nil = rotas fora).
+	Webhooks WebhookDeps
 }
 
 type server struct {
@@ -74,6 +76,7 @@ type server struct {
 	optout   optout.Signer
 	baseURL  string
 	whatsapp WhatsAppDeps
+	webhooks WebhookDeps
 }
 
 type ctxKey struct{}
@@ -81,7 +84,7 @@ type ctxKey struct{}
 // New monta o handler com as rotas públicas e as autenticadas em /v1/.
 func New(d Deps) http.Handler {
 	s := &server{clients: d.Store, store: d.Store, queue: d.Queue, db: d.DB, log: d.Log, now: d.Now,
-		optout: d.OptOut, baseURL: strings.TrimRight(d.BaseURL, "/"), whatsapp: d.WhatsApp}
+		optout: d.OptOut, baseURL: strings.TrimRight(d.BaseURL, "/"), whatsapp: d.WhatsApp, webhooks: d.Webhooks}
 	if s.now == nil {
 		s.now = time.Now
 	}
@@ -103,12 +106,23 @@ func New(d Deps) http.Handler {
 			v1.Handle("GET /v1/dev/outbox", RequireScope(clients.ScopeMessagesRead, http.HandlerFunc(s.devOutbox)))
 		}
 	}
+	if d.Webhooks.Store != nil {
+		v1.Handle("POST /v1/webhooks", RequireScope(clients.ScopeMessagesWrite, http.HandlerFunc(s.postWebhook)))
+		v1.Handle("GET /v1/webhooks", RequireScope(clients.ScopeMessagesRead, http.HandlerFunc(s.listWebhooks)))
+		v1.Handle("DELETE /v1/webhooks/{id}", RequireScope(clients.ScopeMessagesWrite, http.HandlerFunc(s.deleteWebhook)))
+		v1.Handle("GET /v1/webhooks/{id}/deliveries", RequireScope(clients.ScopeMessagesRead, http.HandlerFunc(s.listDeliveries)))
+	}
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /health", s.health)
 	// Descadastro: público (o token assinado é a autorização).
 	mux.HandleFunc("GET /v1/unsubscribe/{token}", s.unsubscribe)
 	mux.HandleFunc("POST /v1/unsubscribe/{token}", s.unsubscribe)
+	if d.Webhooks.Meta != nil && d.Webhooks.AppSecret != "" {
+		// Callback da Meta: público, autenticado pela assinatura do App Secret.
+		mux.HandleFunc("GET /v1/whatsapp/webhook", s.metaVerify)
+		mux.HandleFunc("POST /v1/whatsapp/webhook", s.metaStatuses)
+	}
 	mux.Handle("/v1/", s.authenticate(v1))
 
 	return s.recoverer(s.accessLog(mux))

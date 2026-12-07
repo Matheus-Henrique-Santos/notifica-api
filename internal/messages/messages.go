@@ -42,6 +42,8 @@ type Message struct {
 	ProviderID      string // id da mensagem no provedor (wamid do WhatsApp)
 	CreatedAt       time.Time
 	SentAt          *time.Time
+	DeliveredAt     *time.Time // confirmação de entrega do provedor (WhatsApp)
+	ReadAt          *time.Time // confirmação de leitura do provedor (WhatsApp)
 }
 
 // MaxDedupeKey é o tamanho máximo de dedupe_key / Idempotency-Key.

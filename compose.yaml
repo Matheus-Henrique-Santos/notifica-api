@@ -52,6 +52,14 @@ services:
       WHATSAPP_DRIVER: ${WHATSAPP_DRIVER:-}
       WHATSAPP_GRAPH_VERSION: ${WHATSAPP_GRAPH_VERSION:-v23.0}
       WHATSAPP_TOKEN_KEY: ${WHATSAPP_TOKEN_KEY:-}
+      # Callback de status da Meta (vazio fora de production = segredos de desenvolvimento).
+      WHATSAPP_APP_SECRET: ${WHATSAPP_APP_SECRET:-}
+      WHATSAPP_VERIFY_TOKEN: ${WHATSAPP_VERIFY_TOKEN:-}
+      # Webhooks para http:// e rede local (receptor no próprio PC); vazio = só fora de production.
+      WEBHOOK_ALLOW_PRIVATE: ${WEBHOOK_ALLOW_PRIVATE:-}
+    # Permite entregar webhooks a um receptor rodando no PC (http://host.docker.internal:PORTA).
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     ports:
       - "127.0.0.1:${APP_PORT:-8090}:8090"
     healthcheck:

@@ -143,13 +143,18 @@ type messageResponse struct {
 	Attempts        int        `json:"attempts"`
 	CreatedAt       time.Time  `json:"createdAt"`
 	SentAt          *time.Time `json:"sentAt,omitempty"`
+	DeliveredAt     *time.Time `json:"deliveredAt,omitempty"`
+	ReadAt          *time.Time `json:"readAt,omitempty"`
+	// ProviderMessageID é o id no provedor (wamid do WhatsApp), para conciliar com a Meta.
+	ProviderMessageID string `json:"providerMessageId,omitempty"`
 }
 
 func toMessageResponse(m messages.Message) messageResponse {
 	return messageResponse{
 		ID: m.ID, Channel: m.Channel, To: m.Recipient, Recipient: m.RecipientID, Template: m.Template, TemplateVersion: m.TemplateVersion,
 		Status: m.Status, Error: m.Error, DedupeKey: m.DedupeKey, SendAt: m.SendAt, Attempts: m.Attempts,
-		CreatedAt: m.CreatedAt, SentAt: m.SentAt,
+		CreatedAt: m.CreatedAt, SentAt: m.SentAt, DeliveredAt: m.DeliveredAt, ReadAt: m.ReadAt,
+		ProviderMessageID: m.ProviderID,
 	}
 }
 
