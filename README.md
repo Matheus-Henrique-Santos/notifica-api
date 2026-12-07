@@ -123,7 +123,7 @@ curl localhost:8090/v1/messages -H "$H" -H 'content-type: application/json' \
 
 - O mesmo template pode ter e-mail e WhatsApp; `channel` escolhe qual parte vai. Com `recipient`, usa o `phone` cadastrado (E.164; números do Brasil conferem DDD e 9º dígito).
 - Credenciais por cliente em `PUT /v1/channels/whatsapp` (escopo `admin`): o token é cifrado com AES-256-GCM (`WHATSAPP_TOKEN_KEY`, com o id do cliente como dado associado) e só é aberto na hora do envio; nunca aparece em resposta nem em log.
-- Recusas definitivas da Meta (ex.: `131026` número sem WhatsApp, template inexistente, token inválido) viram `failed` na hora, sem nova tentativa; `429`, `5xx` e limites de taxa tentam de novo com backoff. O `wamid` da Meta fica guardado na mensagem.
+- Recusas definitivas da Meta (ex.: `131026` número sem WhatsApp, template inexistente, token inválido) viram `failed` na hora, sem nova tentativa; `429`, `5xx` e limites de taxa tentam de novo com backoff. O `wamid` da Meta é gravado na mesma transação que marca `sent`; se o banco cair logo depois de um envio aceito, o job desiste sem reenviar (nada de mensagem duplicada no celular do cliente) e registra o `wamid` no log para conciliação.
 - No PC e no CI o driver é **fake** (`WHATSAPP_DRIVER=fake`, recusado em produção): nada sai para a Meta e os envios aparecem em `GET /v1/dev/outbox`.
 
 ### Webhooks de status
@@ -213,7 +213,7 @@ Start-Sleep 2; Invoke-RestMethod "$api/v1/messages/$($m.id)" -Headers $H    # st
 
 Em erro 4xx o `Invoke-RestMethod` lança exceção; o corpo `problem+json` (com o `code`) fica em `$_.ErrorDetails.Message` dentro do `catch`.
 
-A chave de desenvolvimento só é criada com `DEV_SEED=true`; com `APP_ENV=production` o serviço **recusa subir** se `DEV_SEED` estiver ligado, porque essa chave é pública.
+A chave de desenvolvimento só é criada com `DEV_SEED=true`; com `APP_ENV=production` o serviço **recusa subir** se `DEV_SEED` estiver ligado, porque essa chave é pública — e, mesmo que ela exista num banco restaurado de desenvolvimento, em production ela nunca autentica (401).
 
 ### Variáveis de ambiente
 
@@ -221,7 +221,7 @@ A chave de desenvolvimento só é criada com `DEV_SEED=true`; com `APP_ENV=produ
 |---|---|---|
 | `DATABASE_URL` | — (obrigatória) | conexão PostgreSQL |
 | `PORT` | `8090` | porta HTTP |
-| `APP_ENV` | `production` | `local` no compose de desenvolvimento |
+| `APP_ENV` | `production` | `production`, `local`, `development` ou `test` (outro valor impede a subida); `local` no compose de desenvolvimento |
 | `DEV_SEED` | `false` | cria o cliente "Matheus"; recusado em `production` |
 | `AUTO_MIGRATE` | `false` | aplica migrations ao subir (ou use `notifica migrate`) |
 | `SMTP_HOST` / `SMTP_PORT` | `localhost` / `1025` | servidor SMTP |

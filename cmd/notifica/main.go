@@ -147,6 +147,9 @@ func serve(log *slog.Logger) error {
 			Log:     log,
 			OptOut:  optout.NewSigner(cfg.UnsubscribeSecret),
 			BaseURL: cfg.PublicBaseURL,
+			// A chave de desenvolvimento é pública: em production nunca autentica,
+			// mesmo que um banco de dev tenha sido restaurado ali.
+			BlockedKeys: blockedKeys(cfg),
 			WhatsApp: httpapi.WhatsAppDeps{
 				Store: s, Sealer: sealer,
 				DevOutbox: cfg.WhatsAppDriver == "fake" && cfg.AppEnv != "production",
@@ -238,6 +241,14 @@ func healthcheck() error {
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		return fmt.Errorf("health respondeu %d", resp.StatusCode)
+	}
+	return nil
+}
+
+// blockedKeys lista as chaves recusadas no ambiente (a de desenvolvimento, em production).
+func blockedKeys(cfg config.Config) []string {
+	if cfg.AppEnv == "production" {
+		return []string{config.DevKey}
 	}
 	return nil
 }

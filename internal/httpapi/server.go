@@ -64,6 +64,9 @@ type Deps struct {
 	WhatsApp WhatsAppDeps
 	// Webhooks liga as inscrições de status e o callback da Meta (Store nil = rotas fora).
 	Webhooks WebhookDeps
+	// BlockedKeys são chaves recusadas mesmo que existam no banco (em production:
+	// a chave de desenvolvimento, que é pública e pode ter vindo num dump de dev).
+	BlockedKeys []string
 }
 
 type server struct {
@@ -77,6 +80,7 @@ type server struct {
 	baseURL  string
 	whatsapp WhatsAppDeps
 	webhooks WebhookDeps
+	blocked  map[string]bool
 }
 
 type ctxKey struct{}
@@ -106,6 +110,10 @@ func newHandler(d Deps) (http.Handler, []string) {
 		optout: d.OptOut, baseURL: strings.TrimRight(d.BaseURL, "/"), whatsapp: d.WhatsApp, webhooks: d.Webhooks}
 	if s.now == nil {
 		s.now = time.Now
+	}
+	s.blocked = make(map[string]bool, len(d.BlockedKeys))
+	for _, k := range d.BlockedKeys {
+		s.blocked[k] = true
 	}
 
 	v1 := http.NewServeMux()
@@ -183,6 +191,10 @@ func (s *server) authenticate(next http.Handler) http.Handler {
 		key, err := apikey.FromAuthorization(r.Header.Get("Authorization"))
 		if err != nil {
 			unauthorized(w, "envie Authorization: Bearer nt_...")
+			return
+		}
+		if s.blocked[key] {
+			unauthorized(w, "chave de API inválida ou revogada")
 			return
 		}
 		c, err := s.clients.ClientByKeyHash(r.Context(), apikey.Hash(key))

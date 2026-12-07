@@ -278,3 +278,26 @@ func TestPanicViraProblema500(t *testing.T) {
 		t.Fatalf("status %d", rec.Code)
 	}
 }
+
+func TestChaveBloqueadaNaoAutenticaMesmoNoBanco(t *testing.T) {
+	const dev = "nt_dev_matheus_123"
+	loja := lojaPadrao()
+	loja.byHash[string(apikey.Hash(dev))] = clients.Client{ID: "dev", Name: "Matheus", Scopes: []string{clients.ScopeAdmin}}
+
+	liberado := New(Deps{Store: loja, Queue: loja, DB: fakeDB{}, Log: slog.New(slog.NewJSONHandler(io.Discard, nil))})
+	if rec := do(liberado, "GET", "/v1/me", "Bearer "+dev); rec.Code != http.StatusOK {
+		t.Fatalf("fora de production a chave dev vale: %d", rec.Code)
+	}
+
+	producao := New(Deps{Store: loja, Queue: loja, DB: fakeDB{}, Log: slog.New(slog.NewJSONHandler(io.Discard, nil)), BlockedKeys: []string{dev}})
+	rec := do(producao, "GET", "/v1/me", "Bearer "+dev)
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("chave dev em production: %d", rec.Code)
+	}
+	if p := decodeProblem(t, rec); p.Code != "unauthorized" {
+		t.Fatalf("problem: %+v", p)
+	}
+	if rec := do(producao, "GET", "/v1/me", "Bearer "+chaveTorque); rec.Code != http.StatusOK {
+		t.Fatalf("outras chaves seguem valendo: %d", rec.Code)
+	}
+}

@@ -191,3 +191,93 @@ func (l lockedWriter) Write(p []byte) (int, error) {
 	defer l.mu.Unlock()
 	return l.w.Write(p)
 }
+
+// Envio aceito pela Meta mas o banco recusa gravar: o job desiste sem reenviar
+// (o destinatário receberia o WhatsApp duas vezes).
+func TestWhatsAppEnviadoSemGravarNaoReenvia(t *testing.T) {
+	s := novoBanco(t)
+	ctx := context.Background()
+	antes := persistBackoff
+	persistBackoff = 10 * time.Millisecond
+	t.Cleanup(func() { persistBackoff = antes })
+
+	c, _, err := s.CreateClient(ctx, "Torque", []string{clients.ScopeAdmin})
+	if err != nil {
+		t.Fatal(err)
+	}
+	wa := &templates.WhatsApp{Name: "os_pronta", Language: "pt_BR", Params: []string{"{{.placa}}"}}
+	if _, _, err := s.SaveTemplate(ctx, c.ID, templates.Template{Name: "pronta", WhatsApp: wa}); err != nil {
+		t.Fatal(err)
+	}
+	graph := &graphFake{chamadas: map[string]int{}, respostas: map[string][][2]string{
+		"5511900000003": {{"200", `{"messages":[{"id":"wamid.UNICO"}]}`}},
+	}}
+	srv := httptest.NewServer(graph)
+	t.Cleanup(srv.Close)
+	cloud, err := whatsapp.NewCloud(srv.URL, "v23.0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	sealer, err := whatsapp.NewSealer("MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=")
+	if err != nil {
+		t.Fatal(err)
+	}
+	selado, _ := sealer.Seal("EAAG-token", c.ID)
+	if err := s.SetWhatsAppAccount(ctx, c.ID, "106540352242922", selado); err != nil {
+		t.Fatal(err)
+	}
+	// Simula o banco caindo logo depois do envio: gravar "sent" sempre falha.
+	if _, err := s.Pool.Exec(ctx, `
+		CREATE FUNCTION recusa_sent() RETURNS trigger LANGUAGE plpgsql AS $$
+		BEGIN RAISE EXCEPTION 'banco indisponível (simulado)'; END $$;
+		CREATE TRIGGER recusa_sent BEFORE UPDATE ON messages FOR EACH ROW
+		WHEN (NEW.status = 'sent') EXECUTE FUNCTION recusa_sent();`); err != nil {
+		t.Fatal(err)
+	}
+
+	logs := &strings.Builder{}
+	var logMu sync.Mutex
+	q, err := New(s, &fakeMail{falhas: map[string]int{}, tries: map[string]int{}}, "x <x@x.test>",
+		slog.New(slog.NewTextHandler(lockedWriter{w: logs, mu: &logMu}, nil)),
+		Options{MaxAttempts: 5, RetryBase: 20 * time.Millisecond, WhatsApp: CloudWhatsApp{Accounts: s, Sealer: sealer, Cloud: cloud}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := q.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { parar(t, q) })
+
+	m, _, err := q.Enqueue(ctx, messages.Message{ClientID: c.ID, Channel: messages.ChannelWhatsApp, Recipient: "+5511900000003",
+		Template: "pronta", TemplateVersion: 1, Data: map[string]any{"placa": "ABC1D23"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	prazo := time.Now().Add(30 * time.Second)
+	var estado string
+	for time.Now().Before(prazo) {
+		if err := s.Pool.QueryRow(ctx, `SELECT state FROM river_job WHERE args->>'message_id' = $1`, m.ID).Scan(&estado); err != nil {
+			t.Fatal(err)
+		}
+		if estado == "cancelled" || estado == "discarded" || estado == "completed" {
+			break
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	if estado != "cancelled" {
+		t.Fatalf("job deveria ser cancelado sem nova tentativa, estado %q", estado)
+	}
+	time.Sleep(300 * time.Millisecond) // nenhuma tentativa atrasada chega
+	graph.mu.Lock()
+	chamadas := graph.chamadas["5511900000003"]
+	graph.mu.Unlock()
+	if chamadas != 1 {
+		t.Fatalf("WhatsApp enviado %d vezes, esperava 1", chamadas)
+	}
+	logMu.Lock()
+	registro := logs.String()
+	logMu.Unlock()
+	if !strings.Contains(registro, "enviada mas não registrada") || !strings.Contains(registro, "wamid.UNICO") {
+		t.Fatalf("log sem o aviso de conciliação: %s", registro)
+	}
+}

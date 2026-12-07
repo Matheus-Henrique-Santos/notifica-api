@@ -95,3 +95,17 @@ func TestWebhooksERedeInterna(t *testing.T) {
 		t.Fatalf("padrões locais: %+v %v", local, err)
 	}
 }
+
+func TestAppEnvDesconhecidoRecusado(t *testing.T) {
+	for _, appEnv := range []string{"prod", "producao", "staging", "dev"} {
+		_, err := Load(env(map[string]string{"DATABASE_URL": "postgres://x", "APP_ENV": appEnv}))
+		if err == nil || !strings.Contains(err.Error(), "APP_ENV") {
+			t.Fatalf("APP_ENV=%q: esperava recusa, veio %v", appEnv, err)
+		}
+	}
+	for _, appEnv := range []string{"local", "development", "test"} {
+		if _, err := Load(env(map[string]string{"DATABASE_URL": "postgres://x", "APP_ENV": appEnv})); err != nil {
+			t.Fatalf("APP_ENV=%q: %v", appEnv, err)
+		}
+	}
+}

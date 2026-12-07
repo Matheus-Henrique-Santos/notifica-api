@@ -194,13 +194,24 @@ func (s *Store) Delivery(ctx context.Context, id string) (messages.Message, temp
 // novo; sent e failed são finais (uma mensagem final não volta a mudar) e geram
 // o evento message.sent / message.failed na mesma transação.
 func (s *Store) RecordAttempt(ctx context.Context, id, status, errText string, attempt int) error {
+	return s.recordAttempt(ctx, id, status, errText, "", attempt)
+}
+
+// RecordSent marca a mensagem como enviada e guarda o id do provedor (wamid) na
+// MESMA transação do evento message.sent: ou fica tudo gravado, ou nada.
+func (s *Store) RecordSent(ctx context.Context, id, providerID string, attempt int) error {
+	return s.recordAttempt(ctx, id, messages.StatusSent, "", providerID, attempt)
+}
+
+func (s *Store) recordAttempt(ctx context.Context, id, status, errText, providerID string, attempt int) error {
 	err := pgx.BeginFunc(ctx, s.Pool, func(tx pgx.Tx) error {
 		m, err := scanMessage(tx.QueryRow(ctx,
 			`UPDATE messages SET status = $2, error = $3, attempts = GREATEST(attempts, $4), updated_at = now(),
-			        sent_at = CASE WHEN $2 = 'sent' THEN now() END
+			        sent_at = CASE WHEN $2 = 'sent' THEN now() END,
+			        provider_message_id = COALESCE(NULLIF($5, ''), provider_message_id)
 			 WHERE id = $1 AND status = 'queued'
 			 RETURNING `+messageColumns,
-			id, status, errText, attempt))
+			id, status, errText, attempt, providerID))
 		if errors.Is(err, messages.ErrNotFound) {
 			return nil // já finalizada: nada muda, nenhum evento
 		}

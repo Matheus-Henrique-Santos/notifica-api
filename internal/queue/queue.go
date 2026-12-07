@@ -120,8 +120,9 @@ type sendWorker struct {
 	whatsapp WhatsAppSender
 }
 
-// prepare renderiza a mensagem do canal e devolve o envio pronto para disparar.
-func (w *sendWorker) prepare(m messages.Message, t templates.Template) (func(context.Context) error, error) {
+// prepare renderiza a mensagem do canal e devolve o envio pronto para disparar;
+// o envio devolve o id da mensagem no provedor (wamid), quando houver.
+func (w *sendWorker) prepare(m messages.Message, t templates.Template) (func(context.Context) (string, error), error) {
 	switch m.Channel {
 	case messages.ChannelWhatsApp:
 		if w.whatsapp == nil {
@@ -132,22 +133,49 @@ func (w *sendWorker) prepare(m messages.Message, t templates.Template) (func(con
 			return nil, err
 		}
 		msg := whatsapp.Message{To: m.Recipient, Template: t.WhatsApp.Name, Language: t.WhatsApp.Language, Params: params}
-		return func(ctx context.Context) error {
-			id, err := w.whatsapp.Send(ctx, m.ClientID, m.ID, msg)
-			if err != nil {
-				return err
-			}
-			return w.store.SetProviderID(ctx, m.ID, id)
+		return func(ctx context.Context) (string, error) {
+			return w.whatsapp.Send(ctx, m.ClientID, m.ID, msg)
 		}, nil
 	default:
 		r, err := templates.Render(t, m.Data)
 		if err != nil {
 			return nil, err
 		}
-		return func(ctx context.Context) error {
-			return w.mail.Send(ctx, mailer.Email{From: w.from, To: m.Recipient, Subject: r.Subject, Text: r.Text, HTML: r.HTML})
+		return func(ctx context.Context) (string, error) {
+			return "", w.mail.Send(ctx, mailer.Email{From: w.from, To: m.Recipient, Subject: r.Subject, Text: r.Text, HTML: r.HTML})
 		}, nil
 	}
+}
+
+// persistAttempts e persistBackoff controlam quantas vezes o worker tenta gravar
+// um envio que JÁ saiu antes de desistir (variáveis para os testes).
+var (
+	persistAttempts = 4
+	persistBackoff  = 250 * time.Millisecond
+)
+
+// recordSent grava o envio que já aconteceu. Daqui em diante o job NUNCA pode
+// voltar para a fila: repetir reenviaria o e-mail/WhatsApp ao destinatário.
+// Por isso a gravação é tentada algumas vezes com um contexto próprio (o do job
+// pode ter vencido) e, se o banco continuar fora, o job é cancelado em vez de
+// falhar — a mensagem fica "queued" sem reenvio e o erro vai para o log com o
+// wamid, para conciliação manual.
+func (w *sendWorker) recordSent(ctx context.Context, m messages.Message, providerID string, attempt int) error {
+	var err error
+	for i := 0; i < persistAttempts; i++ {
+		if i > 0 {
+			time.Sleep(persistBackoff * time.Duration(i))
+		}
+		recCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		err = w.store.RecordSent(recCtx, m.ID, providerID, attempt)
+		cancel()
+		if err == nil {
+			return nil
+		}
+	}
+	w.log.Error("mensagem enviada mas não registrada; sem nova tentativa para não duplicar",
+		"message", m.ID, "channel", m.Channel, "provider_id", providerID, "err", err)
+	return river.JobCancel(fmt.Errorf("envio %s feito mas não registrado: %w", m.ID, err))
 }
 
 // Timeout de um envio (o SMTP já tem o seu; este é o teto do job).
@@ -182,9 +210,9 @@ func (w *sendWorker) Work(ctx context.Context, job *river.Job[SendArgs]) error {
 		}
 		return river.JobCancel(err)
 	}
-	sendErr := send(ctx)
+	providerID, sendErr := send(ctx)
 	if sendErr == nil {
-		return w.store.RecordAttempt(ctx, m.ID, messages.StatusSent, "", job.Attempt)
+		return w.recordSent(ctx, m, providerID, job.Attempt)
 	}
 	if whatsapp.IsPermanent(sendErr) {
 		// Recusa definitiva da Meta (número sem WhatsApp, template inexistente…): não adianta repetir.

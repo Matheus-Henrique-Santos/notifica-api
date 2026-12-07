@@ -86,6 +86,13 @@ func Load(getenv func(string) string) (Config, error) {
 	if c.AppEnv == "" {
 		c.AppEnv = "production"
 	}
+	// Valores fora da lista são recusados ANTES de decidir os padrões: um "prod" ou
+	// "producao" digitado errado ligaria os segredos e o driver de desenvolvimento.
+	switch c.AppEnv {
+	case "production", "local", "development", "test":
+	default:
+		return c, fmt.Errorf("config: APP_ENV deve ser production, local, development ou test, veio %q", c.AppEnv)
+	}
 	if p := getenv("PORT"); p != "" {
 		n, err := strconv.Atoi(p)
 		if err != nil || n < 1 || n > 65535 {
