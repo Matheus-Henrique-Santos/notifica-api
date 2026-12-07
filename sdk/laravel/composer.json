@@ -1,0 +1,36 @@
+{
+    "name": "matheus-henrique-santos/notifica-api-laravel",
+    "description": "Cliente Laravel da notifica-api: templates, mensagens com deduplicação, destinatários e verificação de webhooks",
+    "type": "library",
+    "license": "MIT",
+    "require": {
+        "php": "^8.2",
+        "illuminate/http": "^12.0 || ^13.0",
+        "illuminate/support": "^12.0 || ^13.0"
+    },
+    "require-dev": {
+        "orchestra/testbench": "^10.0 || ^11.0"
+    },
+    "autoload": {
+        "psr-4": {
+            "NotificaApi\\Laravel\\": "src/"
+        }
+    },
+    "autoload-dev": {
+        "psr-4": {
+            "NotificaApi\\Laravel\\Tests\\": "tests/"
+        }
+    },
+    "extra": {
+        "laravel": {
+            "providers": [
+                "NotificaApi\\Laravel\\NotificaServiceProvider"
+            ]
+        }
+    },
+    "config": {
+        "sort-packages": true
+    },
+    "minimum-stability": "stable",
+    "prefer-stable": true
+}

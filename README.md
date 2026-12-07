@@ -26,7 +26,7 @@ Nasceu de uma necessidade repetida nos meus projetos: lembretes de agendamento d
 - [x] **D** — preferências do destinatário, opt-out por link e horário de silêncio
 - [x] **E** — WhatsApp Cloud API (template aprovado, token cifrado, driver fake no dev); Web Push (VAPID) fica para depois
 - [x] **F** — webhooks de status assinados com HMAC-SHA256 e confirmações de entrega/leitura do WhatsApp
-- [ ] **G** — OpenAPI 3.1, SDK TypeScript e pacote Laravel
+- [x] **G** — OpenAPI 3.1 + Swagger UI, SDK TypeScript e pacote Laravel
 - [ ] **H** — revisão de ponta a ponta (domínio, segurança e documentação)
 
 ## API
@@ -34,6 +34,8 @@ Nasceu de uma necessidade repetida nos meus projetos: lembretes de agendamento d
 Todas as rotas `/v1` exigem `Authorization: Bearer nt_…`. Cada cliente só enxerga os próprios templates e mensagens (de outro cliente → `404`).
 
 A especificação completa (OpenAPI 3.1, com exemplos, códigos de erro e o formato do evento de webhook) fica em `GET /openapi.json`, e a documentação navegável em **http://localhost:8090/docs** (Swagger UI; clique em *Authorize* e cole `nt_dev_matheus_123`). Um teste garante que a especificação descreve exatamente as rotas do servidor, e o CI a valida com o Redocly.
+
+Clientes prontos: [SDK TypeScript](sdk/typescript/README.md) (sem dependências, com `verifyWebhook`) e [pacote Laravel 12/13](sdk/laravel/README.md) (`NotificaClient` + middleware `notifica.webhook`). Os dois assinam e conferem webhooks com o mesmo vetor de teste do servidor.
 
 | Método | Rota | Escopo | Resposta |
 |---|---|---|---|
