@@ -213,6 +213,43 @@ jobs:
           jq -e '(.secret | startswith("whsec_")) and .events == ["message.sent","message.read"]' wh.json
           curl -fsS localhost:8090/v1/webhooks -H "$H" | jq -e '.data | length == 1 and (.[0] | has("secret") | not)'
           curl -fsS "localhost:8090/v1/webhooks/$(jq -r .id wh.json)/deliveries" -H "$H" | jq -e '.data | type == "array"'
+      - name: Webhook de status recebido e assinatura conferida (e-mail enviado → message.sent)
+        run: |
+          set -euo pipefail
+          H='Authorization: Bearer nt_dev_matheus_123'
+          J='content-type: application/json'
+          # Receptor na rede do compose: grava cada entrega (cabeçalho + corpo cru em base64) no log.
+          docker run -d --name receptor --network notifica-api_default python:3.13-alpine python -u -c '
+          import base64, json, http.server
+          class H(http.server.BaseHTTPRequestHandler):
+              def do_POST(self):
+                  corpo = self.rfile.read(int(self.headers["Content-Length"]))
+                  print(json.dumps({"sig": self.headers.get("Notifica-Signature"), "event": self.headers.get("Notifica-Event"), "body": base64.b64encode(corpo).decode()}), flush=True)
+                  self.send_response(204); self.end_headers()
+          http.server.HTTPServer(("0.0.0.0", 8080), H).serve_forever()'
+          wh=$(curl -fsS localhost:8090/v1/webhooks -H "$H" -H "$J" -d '{"url":"http://receptor:8080/status","events":["message.sent"]}' | tee wh2.json | jq -r .id)
+          segredo=$(jq -r .secret wh2.json)
+          id=$(curl -fsS localhost:8090/v1/messages -H "$H" -H "$J" -H 'Idempotency-Key: e2e-status-1' \
+            -d '{"channel":"email","to":"carla@exemplo.com","template":"lembrete","data":{"placa":"E2E1A23","nome":"Carla"}}' | jq -r .id)
+          for _ in $(seq 1 60); do
+            docker logs receptor 2>/dev/null | grep -q '"sig"' && break
+            sleep 0.5
+          done
+          linha=$(docker logs receptor 2>/dev/null | grep '"sig"' | head -n 1)
+          test "$(echo "$linha" | jq -r .event)" = message.sent
+          echo "$linha" | jq -r .body | base64 -d > evento.json
+          jq -e --arg id "$id" '.type == "message.sent" and .data.id == $id and .data.status == "sent" and .data.dedupeKey == "e2e-status-1"' evento.json
+          sig=$(echo "$linha" | jq -r .sig)
+          t=$(echo "$sig" | sed -E 's/.*t=([0-9]+).*/\1/')
+          v1=$(echo "$sig" | sed -E 's/.*v1=([0-9a-f]+).*/\1/')
+          esperado=$( { printf '%s.' "$t"; cat evento.json; } | openssl dgst -sha256 -hmac "$segredo" | awk '{print $NF}')
+          test "$v1" = "$esperado"
+          for _ in $(seq 1 20); do
+            [ "$(curl -fsS "localhost:8090/v1/webhooks/$wh/deliveries" -H "$H" | jq -r '.data[0].status')" = delivered ] && break
+            sleep 0.5
+          done
+          curl -fsS "localhost:8090/v1/webhooks/$wh/deliveries" -H "$H" | jq -e '.data[0].status == "delivered" and .data[0].eventType == "message.sent"'
+          docker rm -f receptor > /dev/null
       - name: Reinício mantém o seed idempotente
         run: |
           docker compose restart api
