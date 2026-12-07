@@ -83,6 +83,25 @@ type ctxKey struct{}
 
 // New monta o handler com as rotas públicas e as autenticadas em /v1/.
 func New(d Deps) http.Handler {
+	h, _ := newHandler(d)
+	return h
+}
+
+// routeSet registra as rotas e guarda os padrões ("MÉTODO /caminho"), para o
+// teste conferir que a especificação OpenAPI descreve exatamente o que existe.
+type routeSet struct{ patterns []string }
+
+func (rs *routeSet) handle(m *http.ServeMux, pattern string, h http.Handler) {
+	m.Handle(pattern, h)
+	rs.patterns = append(rs.patterns, pattern)
+}
+
+func (rs *routeSet) handleFunc(m *http.ServeMux, pattern string, h http.HandlerFunc) {
+	rs.handle(m, pattern, h)
+}
+
+func newHandler(d Deps) (http.Handler, []string) {
+	rs := &routeSet{}
 	s := &server{clients: d.Store, store: d.Store, queue: d.Queue, db: d.DB, log: d.Log, now: d.Now,
 		optout: d.OptOut, baseURL: strings.TrimRight(d.BaseURL, "/"), whatsapp: d.WhatsApp, webhooks: d.Webhooks}
 	if s.now == nil {
@@ -90,42 +109,45 @@ func New(d Deps) http.Handler {
 	}
 
 	v1 := http.NewServeMux()
-	v1.HandleFunc("GET /v1/me", s.me)
-	v1.Handle("PUT /v1/templates/{name}", RequireScope(clients.ScopeMessagesWrite, http.HandlerFunc(s.putTemplate)))
-	v1.Handle("GET /v1/templates/{name}", RequireScope(clients.ScopeMessagesRead, http.HandlerFunc(s.getTemplate)))
-	v1.Handle("POST /v1/messages", RequireScope(clients.ScopeMessagesWrite, http.HandlerFunc(s.postMessage)))
-	v1.Handle("GET /v1/messages/{id}", RequireScope(clients.ScopeMessagesRead, http.HandlerFunc(s.getMessage)))
-	v1.Handle("PUT /v1/recipients/{external_id}", RequireScope(clients.ScopeMessagesWrite, http.HandlerFunc(s.putRecipient)))
-	v1.Handle("GET /v1/recipients/{external_id}", RequireScope(clients.ScopeMessagesRead, http.HandlerFunc(s.getRecipient)))
-	v1.Handle("POST /v1/recipients/{external_id}/preferences", RequireScope(clients.ScopeMessagesWrite, http.HandlerFunc(s.postPreferences)))
+	rs.handleFunc(v1, "GET /v1/me", s.me)
+	rs.handle(v1, "PUT /v1/templates/{name}", RequireScope(clients.ScopeMessagesWrite, http.HandlerFunc(s.putTemplate)))
+	rs.handle(v1, "GET /v1/templates/{name}", RequireScope(clients.ScopeMessagesRead, http.HandlerFunc(s.getTemplate)))
+	rs.handle(v1, "POST /v1/messages", RequireScope(clients.ScopeMessagesWrite, http.HandlerFunc(s.postMessage)))
+	rs.handle(v1, "GET /v1/messages/{id}", RequireScope(clients.ScopeMessagesRead, http.HandlerFunc(s.getMessage)))
+	rs.handle(v1, "PUT /v1/recipients/{external_id}", RequireScope(clients.ScopeMessagesWrite, http.HandlerFunc(s.putRecipient)))
+	rs.handle(v1, "GET /v1/recipients/{external_id}", RequireScope(clients.ScopeMessagesRead, http.HandlerFunc(s.getRecipient)))
+	rs.handle(v1, "POST /v1/recipients/{external_id}/preferences", RequireScope(clients.ScopeMessagesWrite, http.HandlerFunc(s.postPreferences)))
 	if d.WhatsApp.Store != nil {
 		// Credenciais do canal: só admin (o token dá acesso ao número na Meta).
-		v1.Handle("PUT /v1/channels/whatsapp", RequireScope(clients.ScopeAdmin, http.HandlerFunc(s.putWhatsAppAccount)))
-		v1.Handle("GET /v1/channels/whatsapp", RequireScope(clients.ScopeMessagesRead, http.HandlerFunc(s.getWhatsAppAccount)))
+		rs.handle(v1, "PUT /v1/channels/whatsapp", RequireScope(clients.ScopeAdmin, http.HandlerFunc(s.putWhatsAppAccount)))
+		rs.handle(v1, "GET /v1/channels/whatsapp", RequireScope(clients.ScopeMessagesRead, http.HandlerFunc(s.getWhatsAppAccount)))
 		if d.WhatsApp.DevOutbox {
-			v1.Handle("GET /v1/dev/outbox", RequireScope(clients.ScopeMessagesRead, http.HandlerFunc(s.devOutbox)))
+			rs.handle(v1, "GET /v1/dev/outbox", RequireScope(clients.ScopeMessagesRead, http.HandlerFunc(s.devOutbox)))
 		}
 	}
 	if d.Webhooks.Store != nil {
-		v1.Handle("POST /v1/webhooks", RequireScope(clients.ScopeMessagesWrite, http.HandlerFunc(s.postWebhook)))
-		v1.Handle("GET /v1/webhooks", RequireScope(clients.ScopeMessagesRead, http.HandlerFunc(s.listWebhooks)))
-		v1.Handle("DELETE /v1/webhooks/{id}", RequireScope(clients.ScopeMessagesWrite, http.HandlerFunc(s.deleteWebhook)))
-		v1.Handle("GET /v1/webhooks/{id}/deliveries", RequireScope(clients.ScopeMessagesRead, http.HandlerFunc(s.listDeliveries)))
+		rs.handle(v1, "POST /v1/webhooks", RequireScope(clients.ScopeMessagesWrite, http.HandlerFunc(s.postWebhook)))
+		rs.handle(v1, "GET /v1/webhooks", RequireScope(clients.ScopeMessagesRead, http.HandlerFunc(s.listWebhooks)))
+		rs.handle(v1, "DELETE /v1/webhooks/{id}", RequireScope(clients.ScopeMessagesWrite, http.HandlerFunc(s.deleteWebhook)))
+		rs.handle(v1, "GET /v1/webhooks/{id}/deliveries", RequireScope(clients.ScopeMessagesRead, http.HandlerFunc(s.listDeliveries)))
 	}
 
 	mux := http.NewServeMux()
-	mux.HandleFunc("GET /health", s.health)
+	rs.handleFunc(mux, "GET /health", s.health)
+	// Documentação: especificação OpenAPI 3.1 e Swagger UI (públicas, sem dados).
+	rs.handleFunc(mux, "GET /openapi.json", serveOpenAPI)
+	rs.handleFunc(mux, "GET /docs", serveDocs)
 	// Descadastro: público (o token assinado é a autorização).
-	mux.HandleFunc("GET /v1/unsubscribe/{token}", s.unsubscribe)
-	mux.HandleFunc("POST /v1/unsubscribe/{token}", s.unsubscribe)
+	rs.handleFunc(mux, "GET /v1/unsubscribe/{token}", s.unsubscribe)
+	rs.handleFunc(mux, "POST /v1/unsubscribe/{token}", s.unsubscribe)
 	if d.Webhooks.Meta != nil && d.Webhooks.AppSecret != "" {
 		// Callback da Meta: público, autenticado pela assinatura do App Secret.
-		mux.HandleFunc("GET /v1/whatsapp/webhook", s.metaVerify)
-		mux.HandleFunc("POST /v1/whatsapp/webhook", s.metaStatuses)
+		rs.handleFunc(mux, "GET /v1/whatsapp/webhook", s.metaVerify)
+		rs.handleFunc(mux, "POST /v1/whatsapp/webhook", s.metaStatuses)
 	}
 	mux.Handle("/v1/", s.authenticate(v1))
 
-	return s.recoverer(s.accessLog(mux))
+	return s.recoverer(s.accessLog(mux)), rs.patterns
 }
 
 // ClientFrom devolve o cliente autenticado da requisição.

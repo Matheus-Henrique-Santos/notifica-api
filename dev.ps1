@@ -83,6 +83,7 @@ function Start-Stack {
     Write-Host ''
     Write-Host 'notifica-api no ar:' -ForegroundColor Green
     Write-Host "  Saúde:     http://localhost:$($valores.APP_PORT)/health"
+    Write-Host "  API docs:  http://localhost:$($valores.APP_PORT)/docs  (Swagger UI)"
     Write-Host "  E-mails:   http://localhost:$($valores.MAILPIT_PORT)  (Mailpit: tudo que a API envia cai aqui)"
     Write-Host '  Chave dev: nt_dev_matheus_123  (cliente "Matheus", todos os escopos; só em desenvolvimento)'
     Write-Host "  Exemplo:   Invoke-RestMethod http://localhost:$($valores.APP_PORT)/v1/me -Headers @{ Authorization = 'Bearer nt_dev_matheus_123' }"

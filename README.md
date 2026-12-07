@@ -33,6 +33,8 @@ Nasceu de uma necessidade repetida nos meus projetos: lembretes de agendamento d
 
 Todas as rotas `/v1` exigem `Authorization: Bearer nt_…`. Cada cliente só enxerga os próprios templates e mensagens (de outro cliente → `404`).
 
+A especificação completa (OpenAPI 3.1, com exemplos, códigos de erro e o formato do evento de webhook) fica em `GET /openapi.json`, e a documentação navegável em **http://localhost:8090/docs** (Swagger UI; clique em *Authorize* e cole `nt_dev_matheus_123`). Um teste garante que a especificação descreve exatamente as rotas do servidor, e o CI a valida com o Redocly.
+
 | Método | Rota | Escopo | Resposta |
 |---|---|---|---|
 | GET | `/health` | pública | `200 {"status":"ok","database":"up"}` ou `503` se o banco cair |
@@ -181,6 +183,7 @@ O script confere o Docker, cria o `.env`, recusa as portas se estiverem ocupadas
 
 - API: http://localhost:8090 (só em 127.0.0.1; mude `APP_PORT` no `.env` se precisar)
 - Caixa de e-mails de teste (Mailpit): http://localhost:8095 (`MAILPIT_PORT`)
+- Documentação da API (Swagger UI): http://localhost:8090/docs
 - **Chave de desenvolvimento:** `nt_dev_matheus_123` (cliente "Matheus", todos os escopos)
 
 ```bash

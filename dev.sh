@@ -57,6 +57,7 @@ case "$acao" in
     echo
     echo "notifica-api no ar:"
     echo "  Saúde:     http://localhost:${APP_PORT}/health"
+    echo "  API docs:  http://localhost:${APP_PORT}/docs  (Swagger UI)"
     echo "  E-mails:   http://localhost:${MAILPIT_PORT}  (Mailpit: tudo que a API envia cai aqui)"
     echo "  Chave dev: nt_dev_matheus_123  (cliente \"Matheus\", todos os escopos; só em desenvolvimento)"
     echo "  Exemplo:   curl -s http://localhost:${APP_PORT}/v1/me -H 'Authorization: Bearer nt_dev_matheus_123'"

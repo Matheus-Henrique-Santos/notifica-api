@@ -27,6 +27,8 @@ jobs:
         run: test -z "$(gofmt -l . | tee /dev/stderr)"
       - name: go vet
         run: go vet ./...
+      - name: OpenAPI válida (Redocly)
+        run: npx --yes @redocly/cli@2.11.1 lint internal/httpapi/openapi.json
       - name: Testes (unitários + integração com Testcontainers/PostgreSQL 17)
         run: go test -race -count=1 -coverprofile=coverage.out ./...
       - name: Cobertura
@@ -69,6 +71,8 @@ jobs:
           chave=$(docker compose exec -T api /notifica create-client --name Torque --scopes messages:write | tail -n 1)
           curl -fsS localhost:8090/v1/me -H "Authorization: Bearer $chave" | jq -e '.name == "Torque" and .scopes == ["messages:write"]'
           ./dev.sh status
+          curl -fsS localhost:8090/openapi.json | jq -e '.openapi == "3.1.0" and (.paths | has("/v1/messages"))'
+          curl -fsS localhost:8090/docs | grep -q 'id="swagger-ui"'
       - name: Template versionado, fila (202 → sent) e e-mail no Mailpit
         run: |
           set -euo pipefail
