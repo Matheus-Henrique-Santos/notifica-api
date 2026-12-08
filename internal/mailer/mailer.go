@@ -16,6 +16,7 @@ import (
 	"net/mail"
 	"net/smtp"
 	"net/textproto"
+	"net/url"
 	"strings"
 	"time"
 )
@@ -27,6 +28,9 @@ type Email struct {
 	Subject string
 	Text    string
 	HTML    string
+	// Unsubscribe é o link de descadastro de um clique (RFC 8058). Vazio = sem
+	// os cabeçalhos List-Unsubscribe/List-Unsubscribe-Post.
+	Unsubscribe string
 }
 
 // Sender envia um e-mail.
@@ -109,6 +113,19 @@ func (s SMTP) Send(ctx context.Context, e Email) error {
 	return c.Quit()
 }
 
+// unsubscribeHeader aceita só URL http(s) absoluta e sem caracteres que
+// quebrariam o cabeçalho (CR/LF, espaço, "<" e ">").
+func unsubscribeHeader(raw string) (string, bool) {
+	if raw == "" || strings.ContainsAny(raw, "\r\n\t <>") {
+		return "", false
+	}
+	u, err := url.Parse(raw)
+	if err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Host == "" {
+		return "", false
+	}
+	return raw, true
+}
+
 // Build gera a mensagem RFC 5322 (multipart/alternative quando há HTML).
 func Build(e Email, now time.Time) ([]byte, error) {
 	from, err := mail.ParseAddress(e.From)
@@ -135,6 +152,12 @@ func Build(e Email, now time.Time) ([]byte, error) {
 	h("Date", now.Format(time.RFC1123Z))
 	h("Message-ID", fmt.Sprintf("<%s@%s>", hex.EncodeToString(id), domain))
 	h("MIME-Version", "1.0")
+	if u, ok := unsubscribeHeader(e.Unsubscribe); ok {
+		// Gmail e Yahoo exigem os dois cabeçalhos de remetentes em volume; o
+		// POST "List-Unsubscribe=One-Click" vai para o mesmo link, que desliga o canal.
+		h("List-Unsubscribe", "<"+u+">")
+		h("List-Unsubscribe-Post", "List-Unsubscribe=One-Click")
+	}
 
 	if e.HTML == "" {
 		h("Content-Type", "text/plain; charset=utf-8")

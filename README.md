@@ -106,7 +106,7 @@ curl http://localhost:8090/v1/messages -H "$H" -H 'content-type: application/jso
 
 - **Canal desligado** → a mensagem é registrada como `suppressed` (`200`) e nada é enviado.
 - **Horário de silêncio** (no fuso do destinatário; pode cruzar a meia-noite) → o envio é adiado para o fim da janela e `sendAt` mostra quando sai.
-- **Descadastro sem login**: com `recipient`, o template ganha a variável `{{.UnsubscribeURL}}` — link assinado com HMAC-SHA256 (`UNSUBSCRIBE_SECRET`, obrigatório em produção) que vale só para aquele destinatário e canal. Abrir o link mostra uma confirmação (antivírus que abrem links sozinhos não descadastram ninguém); o botão — ou um `POST` no mesmo link, como no List-Unsubscribe-Post — desliga o canal.
+- **Descadastro sem login**: com `recipient`, o template ganha a variável `{{.UnsubscribeURL}}` — link assinado com HMAC-SHA256 (`UNSUBSCRIBE_SECRET`, obrigatório em produção) que vale só para aquele destinatário e canal. Abrir o link mostra uma confirmação (antivírus que abrem links sozinhos não descadastram ninguém); o botão — ou um `POST` no mesmo link — desliga o canal. Esses e-mails também levam os cabeçalhos `List-Unsubscribe` e `List-Unsubscribe-Post: List-Unsubscribe=One-Click` (RFC 8058, exigidos por Gmail e Yahoo de remetentes em volume), então o botão "Cancelar inscrição" do próprio provedor funciona sem abrir a página. Mensagens com `to` direto, sem destinatário cadastrado, não levam esses cabeçalhos.
 - `PUBLIC_BASE_URL` define o endereço usado no link (padrão `http://localhost:8090`).
 
 ### WhatsApp (Cloud API da Meta)

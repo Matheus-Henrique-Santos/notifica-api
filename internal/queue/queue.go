@@ -141,8 +141,14 @@ func (w *sendWorker) prepare(m messages.Message, t templates.Template) (func(con
 		if err != nil {
 			return nil, err
 		}
+		e := mailer.Email{From: w.from, To: m.Recipient, Subject: r.Subject, Text: r.Text, HTML: r.HTML}
+		if m.RecipientID != "" {
+			// Só destinatário cadastrado tem link assinado pelo servidor; com
+			// `to` direto o UnsubscribeURL viria do cliente e não vira cabeçalho.
+			e.Unsubscribe, _ = m.Data["UnsubscribeURL"].(string)
+		}
 		return func(ctx context.Context) (string, error) {
-			return "", w.mail.Send(ctx, mailer.Email{From: w.from, To: m.Recipient, Subject: r.Subject, Text: r.Text, HTML: r.HTML})
+			return "", w.mail.Send(ctx, e)
 		}, nil
 	}
 }

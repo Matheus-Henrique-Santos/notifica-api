@@ -77,3 +77,43 @@ func TestBuildRecusaEnderecoInvalido(t *testing.T) {
 		t.Fatal("aceitou destinatário inválido")
 	}
 }
+
+func TestBuildListUnsubscribeUmClique(t *testing.T) {
+	link := "https://notifica.exemplo.com/v1/unsubscribe/abc.DEF-1_2"
+	raw, err := Build(Email{From: "a@b.test", To: "c@d.test", Subject: "x", Text: "y", Unsubscribe: link}, time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	m, err := mail.ReadMessage(strings.NewReader(string(raw)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := m.Header.Get("List-Unsubscribe"); got != "<"+link+">" {
+		t.Fatalf("List-Unsubscribe = %q", got)
+	}
+	if got := m.Header.Get("List-Unsubscribe-Post"); got != "List-Unsubscribe=One-Click" {
+		t.Fatalf("List-Unsubscribe-Post = %q", got)
+	}
+}
+
+func TestBuildSemListUnsubscribeQuandoLinkAusenteOuInvalido(t *testing.T) {
+	for _, link := range []string{
+		"",
+		"javascript:alert(1)",
+		"/v1/unsubscribe/relativo",
+		"https://x.test/a\r\nBcc: z@y.test",
+		"https://x.test/a>, <mailto:z@y.test",
+	} {
+		raw, err := Build(Email{From: "a@b.test", To: "c@d.test", Subject: "x", Text: "y", Unsubscribe: link}, time.Now())
+		if err != nil {
+			t.Fatal(err)
+		}
+		m, err := mail.ReadMessage(strings.NewReader(string(raw)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if m.Header.Get("List-Unsubscribe") != "" || m.Header.Get("List-Unsubscribe-Post") != "" || m.Header.Get("Bcc") != "" {
+			t.Fatalf("link %q gerou cabeçalho: %v", link, m.Header)
+		}
+	}
+}

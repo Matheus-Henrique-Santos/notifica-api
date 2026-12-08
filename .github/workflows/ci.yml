@@ -164,7 +164,10 @@ jobs:
           mid=$(curl -fsS 'localhost:8095/api/v1/search?query=to:bia@exemplo.com' | jq -r '.messages[0].ID')
           link=$(curl -fsS "localhost:8095/api/v1/message/$mid" | jq -r .Text | grep -o 'http://localhost:8090/v1/unsubscribe/[A-Za-z0-9_.-]*')
           curl -fsS "$link" | grep -q 'Confirmar descadastro'
-          curl -fsS -X POST "$link" | grep -q 'Descadastro concluído'
+          curl -fsS "localhost:8095/api/v1/message/$mid/headers" > headers.json
+          jq -e --arg l "<$link>" '."List-Unsubscribe"[0] == $l and ."List-Unsubscribe-Post"[0] == "List-Unsubscribe=One-Click"' headers.json
+          # One-click (RFC 8058): o provedor de e-mail faz o POST com este corpo.
+          curl -fsS -X POST "$link" -H 'content-type: application/x-www-form-urlencoded' --data 'List-Unsubscribe=One-Click' | grep -q 'Descadastro concluído'
           test "$(curl -s -o /dev/null -w '%{http_code}' -X POST "${link%???}AAA")" = 400
           curl -fsS localhost:8090/v1/messages -H "$H" -H "$J" -d '{"channel":"email","recipient":"cliente-42","template":"aviso","data":{}}' | jq -e '.status == "suppressed"'
       - name: WhatsApp com o driver fake (template aprovado, fila e caixa de saída)
