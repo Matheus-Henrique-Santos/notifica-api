@@ -2,7 +2,7 @@
 
 Serviço de **notificações multicanal** (e-mail, WhatsApp, Web Push e webhook) que qualquer sistema pluga por HTTP: o sistema pede "avise o cliente X com o template Y" e o notifica-api cuida de fila, tentativas, deduplicação, preferências do destinatário e status de entrega.
 
-Nasceu de uma necessidade repetida nos meus projetos: lembretes de agendamento do **Torque** (oficinas), alertas de orçamento do **Meus Gastos**, convites do **Super Gestão** e lembretes da **ZenFisio**. Em vez de cada um reimplementar e-mail e WhatsApp, todos falam com um serviço só — e continuam funcionando sem ele (cada projeto tem um adaptador com driver local padrão).
+Nasceu de uma necessidade repetida nos meus projetos: lembretes de agendamento do **Torque** (oficinas), alertas de orçamento do **Meus Gastos**, convites do **Super Gestão** e lembretes da **controlador_agendas**. Em vez de cada um reimplementar e-mail e WhatsApp, todos falam com um serviço só — e continuam funcionando sem ele (cada projeto tem um adaptador com driver local padrão).
 
 ## Decisões
 

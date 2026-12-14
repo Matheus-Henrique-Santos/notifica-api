@@ -87,7 +87,7 @@ func TestWebhooksIntegracao(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	outro, _, err := s.CreateClient(ctx, "ZenFisio", []string{clients.ScopeAdmin})
+	outro, _, err := s.CreateClient(ctx, "controlador_agendas", []string{clients.ScopeAdmin})
 	if err != nil {
 		t.Fatal(err)
 	}

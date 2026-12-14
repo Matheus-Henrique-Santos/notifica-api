@@ -55,7 +55,7 @@ func (g *graphFake) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 func TestWhatsAppIntegracao(t *testing.T) {
 	s := novoBanco(t)
 	ctx := context.Background()
-	c, _, err := s.CreateClient(ctx, "ZenFisio", []string{clients.ScopeAdmin})
+	c, _, err := s.CreateClient(ctx, "controlador_agendas", []string{clients.ScopeAdmin})
 	if err != nil {
 		t.Fatal(err)
 	}
