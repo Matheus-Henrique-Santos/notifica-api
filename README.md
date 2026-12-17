@@ -191,7 +191,7 @@ powershell -ExecutionPolicy Bypass -File .\dev.ps1 -Acao Status    # Logs | Down
 ```bash
 git clone https://github.com/Matheus-Henrique-Santos/notifica-api.git ~/notifica-api
 cd ~/notifica-api
-./dev.sh          # status | logs | down | reset (-y pula a confirmação)
+./dev.sh          # validate | status | logs | down | reset (-y pula a confirmação)
 ```
 
 O script confere o Docker, cria o `.env`, recusa as portas se estiverem ocupadas, sobe PostgreSQL + Mailpit + API, aplica as migrations, espera o healthcheck e imprime:
@@ -225,6 +225,27 @@ Start-Sleep 2; Invoke-RestMethod "$api/v1/messages/$($m.id)" -Headers $H    # st
 Em erro 4xx o `Invoke-RestMethod` lança exceção; o corpo `problem+json` (com o `code`) fica em `$_.ErrorDetails.Message` dentro do `catch`.
 
 A chave de desenvolvimento só é criada com `DEV_SEED=true`; com `APP_ENV=production` o serviço **recusa subir** se `DEV_SEED` estiver ligado, porque essa chave é pública — e, mesmo que ela exista num banco restaurado de desenvolvimento, em production ela nunca autentica (401).
+
+### Validar no seu PC
+
+Um comando sobe a stack (se ainda não estiver no ar) e percorre a API como um cliente faria: e-mail pela fila até o Mailpit (repetir a chave não envia outro), template com variável faltando, descadastro pelo link do e-mail, WhatsApp pelo driver fake e webhooks. Nada sai do computador, e cada execução usa destinatários novos.
+
+```bash
+./dev.sh validate          # WSL / Linux
+```
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\dev.ps1 Validate         # Windows (PowerShell 5.1 ou 7)
+```
+
+Precisa do **Node.js 20+** (Windows: `winget install OpenJS.NodeJS.LTS`; WSL: `nvm install --lts`), sem instalar pacote nenhum. Cada fluxo sai com ✓ ou ✗ e o motivo, e no fim vem o resumo:
+
+```text
+Validação: 8/8 fluxos ok
+Relatório: validacao/2026-12-17_2105/relatorio.md
+```
+
+A pasta `validacao/<data>/` (fora do Git) guarda `relatorio.md`, `resultado.json` e `email.html`. O código de saída é diferente de 0 se algum fluxo falhar. O CI roda os dois scripts a cada mudança.
 
 ### Variáveis de ambiente
 
