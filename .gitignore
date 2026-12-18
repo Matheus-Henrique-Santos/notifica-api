@@ -1,4 +1,5 @@
 .env
+/validacao/
 /bin/
 /dist/
 coverage.out
