@@ -53,7 +53,29 @@ func decodeBytes(w http.ResponseWriter, body []byte, dst any) bool {
 		writeProblem(w, http.StatusBadRequest, "invalid_request", "o corpo deve ter um único objeto JSON")
 		return false
 	}
+	if hasNUL(body) {
+		writeProblem(w, http.StatusBadRequest, "invalid_request", `o corpo tem um texto com o caractere nulo (\u0000)`)
+		return false
+	}
 	return true
+}
+
+// hasNUL procura U+0000 nos textos do JSON (chaves e valores), que o PostgreSQL
+// não guarda. Confere o valor decodificado: "\\u0000" é um texto comum.
+func hasNUL(body []byte) bool {
+	if !bytes.Contains(body, []byte(`\u0000`)) {
+		return false // atalho: em JSON válido o caractere só aparece escapado
+	}
+	dec := json.NewDecoder(bytes.NewReader(body))
+	for {
+		tok, err := dec.Token()
+		if err != nil {
+			return false
+		}
+		if s, ok := tok.(string); ok && strings.IndexByte(s, 0) >= 0 {
+			return true
+		}
+	}
 }
 
 type templateRequest struct {
@@ -170,7 +192,7 @@ func (s *server) postMessage(w http.ResponseWriter, r *http.Request) {
 	if req.DedupeKey == "" {
 		req.DedupeKey = strings.TrimSpace(r.Header.Get("Idempotency-Key"))
 	}
-	if len(req.DedupeKey) > messages.MaxDedupeKey || strings.ContainsAny(req.DedupeKey, "\x00\r\n") {
+	if len(req.DedupeKey) > messages.MaxDedupeKey || !validText(req.DedupeKey) || strings.ContainsAny(req.DedupeKey, "\r\n") {
 		writeProblem(w, http.StatusUnprocessableEntity, "invalid_dedupe_key", "dedupe_key (ou Idempotency-Key) deve ter até 128 caracteres")
 		return
 	}
@@ -178,13 +200,28 @@ func (s *server) postMessage(w http.ResponseWriter, r *http.Request) {
 		writeProblem(w, http.StatusUnprocessableEntity, "unsupported_channel", `canais aceitos: "email", "whatsapp"`)
 		return
 	}
+	if (req.To == "") == (req.Recipient == "") {
+		writeProblem(w, http.StatusUnprocessableEntity, "invalid_recipient", "informe to (e-mail ou telefone E.164) ou recipient (external_id cadastrado), um dos dois")
+		return
+	}
+	if req.DedupeKey != "" {
+		// Antes das validações que mudam com o tempo: a repetição de um pedido já
+		// aceito devolve o original mesmo que o send_at tenha passado, o template
+		// tenha ganhado uma variável ou o destinatário tenha ficado sem e-mail.
+		original, err := s.store.MessageByDedupeKey(r.Context(), c.ID, req.DedupeKey)
+		if err == nil {
+			replay(w, original, req)
+			return
+		}
+		if !errors.Is(err, messages.ErrNotFound) {
+			s.internal(w, "ler mensagem pela dedupe_key", err)
+			return
+		}
+	}
 	whats := req.Channel == messages.ChannelWhatsApp
 	var dest *recipients.Recipient
 	address := ""
 	switch {
-	case (req.To == "") == (req.Recipient == ""):
-		writeProblem(w, http.StatusUnprocessableEntity, "invalid_recipient", "informe to (e-mail ou telefone E.164) ou recipient (external_id cadastrado), um dos dois")
-		return
 	case req.Recipient != "":
 		rec, err := s.store.Recipient(r.Context(), c.ID, req.Recipient)
 		if errors.Is(err, recipients.ErrNotFound) {
@@ -208,19 +245,19 @@ func (s *server) postMessage(w http.ResponseWriter, r *http.Request) {
 			address = rec.Phone
 		}
 	case whats:
-		phone, err := whatsapp.NormalizePhone(req.To)
+		phone, err := directAddress(req)
 		if err != nil {
 			writeProblem(w, http.StatusUnprocessableEntity, "invalid_recipient", "telefone do destinatário inválido (E.164, ex.: +5511987654321)")
 			return
 		}
 		address = phone
 	default:
-		to, err := mail.ParseAddress(strings.TrimSpace(req.To))
-		if err != nil || strings.ContainsAny(to.Address, "\r\n") {
+		to, err := directAddress(req)
+		if err != nil {
 			writeProblem(w, http.StatusUnprocessableEntity, "invalid_recipient", "e-mail do destinatário inválido")
 			return
 		}
-		address = to.Address
+		address = to
 	}
 	if req.SendAt != nil {
 		now := s.now()
@@ -299,14 +336,8 @@ func (s *server) postMessage(w http.ResponseWriter, r *http.Request) {
 		s.internal(w, "enfileirar mensagem", err)
 		return
 	}
-	if !created {
-		if !samePedido(m, msg) {
-			writeProblem(w, http.StatusUnprocessableEntity, "idempotency_key_reused",
-				"esta dedupe_key (ou Idempotency-Key) já foi usada num pedido com outro canal, destinatário, template ou dados")
-			return
-		}
-		w.Header().Set("Idempotent-Replayed", "true")
-		writeJSON(w, http.StatusOK, toMessageResponse(m))
+	if !created { // outro pedido com a mesma chave ganhou a corrida
+		replay(w, m, req)
 		return
 	}
 	w.Header().Set("Location", "/v1/messages/"+m.ID)
@@ -341,31 +372,61 @@ func (s *server) internal(w http.ResponseWriter, what string, err error) {
 	writeProblem(w, http.StatusInternalServerError, "internal_error", "")
 }
 
+// directAddress normaliza o `to`: telefone E.164 no WhatsApp, só o endereço no e-mail.
+func directAddress(req messageRequest) (string, error) {
+	if req.Channel == messages.ChannelWhatsApp {
+		return whatsapp.NormalizePhone(req.To)
+	}
+	to, err := mail.ParseAddress(strings.TrimSpace(req.To))
+	if err != nil {
+		return "", err
+	}
+	if strings.ContainsAny(to.Address, "\r\n") {
+		return "", errors.New("e-mail com quebra de linha")
+	}
+	return to.Address, nil
+}
+
+// replay responde a um pedido cuja dedupe_key já foi usada: 200 com a mensagem
+// original se for o mesmo pedido, 422 se for outro.
+func replay(w http.ResponseWriter, original messages.Message, req messageRequest) {
+	if !samePedido(original, req) {
+		writeProblem(w, http.StatusUnprocessableEntity, "idempotency_key_reused",
+			"esta dedupe_key (ou Idempotency-Key) já foi usada num pedido com outro canal, destinatário, template ou dados")
+		return
+	}
+	w.Header().Set("Idempotent-Replayed", "true")
+	writeJSON(w, http.StatusOK, toMessageResponse(original))
+}
+
 // samePedido diz se a repetição de uma dedupe_key é o MESMO pedido (retentativa
 // do cliente) e não um pedido novo reaproveitando a chave por engano — nesse caso
-// devolver a mensagem antiga esconderia que a nova nunca foi enviada. A versão do
-// template não entra: ela pode ter mudado entre a tentativa original e a repetição.
-func samePedido(original, repetido messages.Message) bool {
-	if original.Channel != repetido.Channel || original.Template != repetido.Template {
+// devolver a mensagem antiga esconderia que a nova nunca foi enviada. Não entram
+// a versão do template, que pode ter mudado entre as tentativas, nem o send_at:
+// quem repete calculando "daqui a 5 minutos" manda outro horário a cada vez.
+func samePedido(original messages.Message, req messageRequest) bool {
+	if original.Channel != req.Channel || original.Template != req.Template || original.RecipientID != req.Recipient {
 		return false
 	}
-	if original.RecipientID != "" || repetido.RecipientID != "" {
-		if original.RecipientID != repetido.RecipientID {
+	if req.Recipient == "" {
+		if to, err := directAddress(req); err != nil || to != original.Recipient {
 			return false
 		}
-	} else if original.Recipient != repetido.Recipient {
-		return false
 	}
-	a, errA := json.Marshal(original.Data)
-	b, errB := json.Marshal(repetido.Data)
-	if errA != nil || errB != nil {
-		return false
+	a, errA := json.Marshal(clientData(original.Data, req.Recipient != ""))
+	b, errB := json.Marshal(clientData(req.Data, req.Recipient != ""))
+	return errA == nil && errB == nil && bytes.Equal(a, b)
+}
+
+// clientData devolve os dados como o cliente mandou. Com destinatário
+// cadastrado, o UnsubscribeURL é posto pelo serviço e não faz parte do pedido.
+func clientData(data map[string]any, registered bool) map[string]any {
+	out := make(map[string]any, len(data))
+	for k, v := range data {
+		if registered && k == "UnsubscribeURL" {
+			continue
+		}
+		out[k] = v
 	}
-	if string(a) == "null" {
-		a = []byte("{}")
-	}
-	if string(b) == "null" {
-		b = []byte("{}")
-	}
-	return bytes.Equal(a, b)
+	return out
 }

@@ -2,6 +2,7 @@ package httpapi
 
 import (
 	"encoding/json"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
@@ -234,6 +235,62 @@ func TestDeduplicacao(t *testing.T) {
 	}
 	if n := len(a.st.messages); n != 3 {
 		t.Fatalf("mensagens gravadas = %d, esperado 3", n)
+	}
+}
+
+// Entre o pedido e a repetição o mundo muda; o pedido aceito continua aceito.
+func TestRepeticaoDevolveOriginalMesmoQueAsValidacoesMudem(t *testing.T) {
+	a := novoAmbiente(t)
+	a.req("PUT", "/v1/templates/lembrete", chaveTorque, corpoTemplate)
+	a.req("PUT", "/v1/recipients/cli-1", chaveTorque, `{"email":"ana@exemplo.com"}`)
+	corpo := fmt.Sprintf(`{"channel":"email","recipient":"cli-1","template":"lembrete","data":{"placa":"X","nome":"Ana"},"dedupe_key":"k1","send_at":%q}`,
+		agora.Add(5*time.Second).Format(time.RFC3339))
+	primeiro := a.req("POST", "/v1/messages", chaveTorque, corpo)
+	if primeiro.Code != 202 {
+		t.Fatalf("pedido: %d %s", primeiro.Code, primeiro.Body)
+	}
+	antes := agora
+	agora = agora.Add(10 * time.Second) // o send_at ficou no passado
+	defer func() { agora = antes }()
+	a.req("PUT", "/v1/templates/lembrete", chaveTorque, `{"subject":"{{.novo}}","text":"{{.novo}}"}`)
+	a.req("PUT", "/v1/recipients/cli-1", chaveTorque, `{"phone":"+5511987654321"}`)
+
+	repetido := a.req("POST", "/v1/messages", chaveTorque, corpo)
+	if repetido.Code != 200 || repetido.Header().Get("Idempotent-Replayed") != "true" {
+		t.Fatalf("repetição: %d %s", repetido.Code, repetido.Body)
+	}
+	if n := len(a.st.messages); n != 1 {
+		t.Fatalf("mensagens gravadas = %d", n)
+	}
+	outro := strings.Replace(corpo, `"placa":"X"`, `"placa":"Y"`, 1)
+	if rec := a.req("POST", "/v1/messages", chaveTorque, outro); rec.Code != 422 || codigo(t, rec) != "idempotency_key_reused" {
+		t.Fatalf("outro pedido com a chave: %d %s", rec.Code, rec.Body)
+	}
+}
+
+func TestTextoQueOBancoNaoGuarda(t *testing.T) {
+	a := novoAmbiente(t)
+	a.req("PUT", "/v1/templates/lembrete", chaveTorque, corpoTemplate)
+	msg := `{"channel":"email","to":"ana@exemplo.com","template":"lembrete","data":{"placa":"X","nome":"%s"}}`
+	for _, tc := range []struct {
+		method, path, body string
+		status             int
+	}{
+		{"POST", "/v1/messages", fmt.Sprintf(msg, `a\u0000b`), 400},
+		{"POST", "/v1/messages", fmt.Sprintf(msg, `a\\u0000b`), 202}, // barra escapada: texto comum
+		{"PUT", "/v1/templates/outro", `{"subject":"a\u0000","text":"b"}`, 400},
+		{"GET", "/v1/recipients/%FF", "", 404},
+		{"GET", "/v1/templates/a%00b", "", 404},
+	} {
+		if rec := a.req(tc.method, tc.path, chaveTorque, tc.body); rec.Code != tc.status {
+			t.Errorf("%s %s %s: %d %s", tc.method, tc.path, tc.body, rec.Code, rec.Body)
+		}
+	}
+	if rec := a.req("POST", "/v1/messages", chaveTorque, fmt.Sprintf(msg, "Ana"), "Idempotency-Key", "k\xff"); rec.Code != 422 || codigo(t, rec) != "invalid_dedupe_key" {
+		t.Errorf("chave fora do UTF-8: %d %s", rec.Code, rec.Body)
+	}
+	if rec := a.req("POST", "/v1/messages", chaveTorque, `{"channel":"email","to":"ana@exemplo.com","template":"lembrete","data":{"placa":"X","nome":null}}`); rec.Code != 422 || codigo(t, rec) != "missing_variable" {
+		t.Errorf("variável null: %d %s", rec.Code, rec.Body)
 	}
 }
 

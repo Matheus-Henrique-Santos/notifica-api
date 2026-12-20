@@ -1542,12 +1542,12 @@
           "dedupe_key": {
             "type": "string",
             "maxLength": 128,
-            "description": "Única por cliente: repetir devolve a mesma mensagem (200)."
+            "description": "Única por cliente: repetir o pedido devolve a mensagem original (200), mesmo que o send_at tenha passado ou o template tenha mudado."
           },
           "send_at": {
             "type": "string",
             "format": "date-time",
-            "description": "Agendamento no futuro, em até 30 dias."
+            "description": "Agendamento no futuro, em até 30 dias. Numa repetição com a mesma dedupe_key é ignorado: vale o agendamento original."
           }
         }
       },

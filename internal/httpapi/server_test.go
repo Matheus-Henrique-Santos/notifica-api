@@ -141,6 +141,15 @@ func (f *fakeStore) MessageByID(_ context.Context, clientID, id string) (message
 	return m, nil
 }
 
+func (f *fakeStore) MessageByDedupeKey(_ context.Context, clientID, key string) (messages.Message, error) {
+	for _, m := range f.messages {
+		if m.ClientID == clientID && m.DedupeKey == key {
+			return m, nil
+		}
+	}
+	return messages.Message{}, messages.ErrNotFound
+}
+
 type fakeDB struct{ err error }
 
 func (f fakeDB) Ping(context.Context) error { return f.err }
