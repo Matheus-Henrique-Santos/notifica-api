@@ -1,6 +1,7 @@
 package templates
 
 import (
+	"encoding/json"
 	"errors"
 	"strings"
 	"testing"
@@ -90,5 +91,62 @@ func TestSameContent(t *testing.T) {
 	outro.HTML = ""
 	if lembrete.SameContent(outro) {
 		t.Fatal("HTML diferente deveria contar")
+	}
+}
+
+// dados decodifica como a API faz: números viram float64 e null vira nil.
+func dados(t *testing.T, raw string) map[string]any {
+	t.Helper()
+	var d map[string]any
+	if err := json.Unmarshal([]byte(raw), &d); err != nil {
+		t.Fatal(err)
+	}
+	return d
+}
+
+func TestNumerosSemNotacaoCientifica(t *testing.T) {
+	tpl := Template{
+		Name: "p", Subject: "Pedido {{.pedido}}",
+		Text:     `{{.valor}} {{.preco}} {{.item.qtd}} {{index .ids 0}} {{printf "%.2f" .preco}} {{if gt .preco 5.0}}caro{{end}}`,
+		HTML:     `<a href="https://x.test/p/{{.pedido}}">{{.tel}}</a>`,
+		WhatsApp: &WhatsApp{Name: "p", Language: "pt_BR", Params: []string{"{{.pedido}}"}},
+	}
+	d := dados(t, `{"pedido":1234567,"valor":1000000,"preco":19.9,"item":{"qtd":12345678},"ids":[7654321],"tel":5511987654321}`)
+	r, err := Render(tpl, d)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r.Subject != "Pedido 1234567" || r.Text != "1000000 19.9 12345678 7654321 19.90 caro" ||
+		r.HTML != `<a href="https://x.test/p/1234567">5511987654321</a>` {
+		t.Fatalf("%+v", r)
+	}
+	if p, err := RenderWhatsApp(tpl, d); err != nil || p[0] != "1234567" {
+		t.Fatalf("whatsapp: %v %v", p, err)
+	}
+	if _, ok := d["pedido"].(float64); !ok {
+		t.Fatal("Render alterou os dados do pedido")
+	}
+}
+
+func TestValorNullNaoChegaAoDestinatario(t *testing.T) {
+	d := dados(t, `{"nome":null,"cliente":{"cpf":null},"ok":"sim"}`)
+	for campo, tpl := range map[string]Template{
+		"assunto":  {Subject: "Oi {{.nome}}", Text: "x"},
+		"texto":    {Subject: "x", Text: "Oi {{.nome}}"},
+		"html":     {Subject: "x", Text: "x", HTML: "<b>{{.nome}}</b>"},
+		"aninhado": {Subject: "x", Text: "{{.cliente.cpf}}"},
+	} {
+		if _, err := Render(tpl, d); !errors.Is(err, ErrMissingVariable) || !strings.Contains(err.Error(), "cliente.cpf, nome") {
+			t.Errorf("%s: %v", campo, err)
+		}
+	}
+	w := Template{WhatsApp: &WhatsApp{Name: "p", Language: "pt_BR", Params: []string{"{{.nome}}"}}}
+	if _, err := RenderWhatsApp(w, d); !errors.Is(err, ErrMissingVariable) {
+		t.Errorf("whatsapp: %v", err)
+	}
+	// Campo opcional: null é falso, e o template decide o que mostrar.
+	r, err := Render(Template{Subject: "x", Text: `{{if .nome}}Olá, {{.nome}}{{else}}Olá{{end}} {{or .nome "cliente"}}`}, d)
+	if err != nil || r.Text != "Olá cliente" {
+		t.Fatalf("opcional: %q %v", r.Text, err)
 	}
 }

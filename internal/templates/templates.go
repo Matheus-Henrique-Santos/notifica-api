@@ -132,9 +132,7 @@ func RenderWhatsApp(t Template, data map[string]any) ([]string, error) {
 	if t.WhatsApp == nil {
 		return nil, fmt.Errorf("%w: o template não tem a parte whatsapp", ErrInvalid)
 	}
-	if data == nil {
-		data = map[string]any{}
-	}
+	data, nulls := normalize(data)
 	out := make([]string, len(t.WhatsApp.Params))
 	var buf bytes.Buffer
 	for i, p := range t.WhatsApp.Params {
@@ -148,6 +146,9 @@ func RenderWhatsApp(t Template, data map[string]any) ([]string, error) {
 				return nil, fmt.Errorf("%w: %v", ErrMissingVariable, err)
 			}
 			return nil, fmt.Errorf("%w: %v", ErrInvalid, err)
+		}
+		if err := checkNulls(buf.String(), nulls); err != nil {
+			return nil, err
 		}
 		out[i] = strings.Join(strings.Fields(buf.String()), " ")
 		if out[i] == "" {
@@ -186,9 +187,7 @@ func Render(t Template, data map[string]any) (Rendered, error) {
 	if err != nil {
 		return Rendered{}, fmt.Errorf("%w: %v", ErrInvalid, err)
 	}
-	if data == nil {
-		data = map[string]any{}
-	}
+	data, nulls := normalize(data)
 	var r Rendered
 	var buf bytes.Buffer
 	exec := func(run func() error) (string, error) {
@@ -199,7 +198,7 @@ func Render(t Template, data map[string]any) (Rendered, error) {
 			}
 			return "", fmt.Errorf("%w: %v", ErrInvalid, err)
 		}
-		return buf.String(), nil
+		return buf.String(), checkNulls(buf.String(), nulls)
 	}
 	if r.Subject, err = exec(func() error { return p.subject.Execute(&buf, data) }); err != nil {
 		return Rendered{}, err
