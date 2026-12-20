@@ -131,10 +131,12 @@ func TestNumerosSemNotacaoCientifica(t *testing.T) {
 func TestValorNullNaoChegaAoDestinatario(t *testing.T) {
 	d := dados(t, `{"nome":null,"cliente":{"cpf":null},"ok":"sim"}`)
 	for campo, tpl := range map[string]Template{
-		"assunto":  {Subject: "Oi {{.nome}}", Text: "x"},
-		"texto":    {Subject: "x", Text: "Oi {{.nome}}"},
-		"html":     {Subject: "x", Text: "x", HTML: "<b>{{.nome}}</b>"},
-		"aninhado": {Subject: "x", Text: "{{.cliente.cpf}}"},
+		"assunto":        {Subject: "Oi {{.nome}}", Text: "x"},
+		"texto":          {Subject: "x", Text: "Oi {{.nome}}"},
+		"html":           {Subject: "x", Text: "x", HTML: "<b>{{.nome}}</b>"},
+		"aninhado":       {Subject: "x", Text: "{{.cliente.cpf}}"},
+		"printf":         {Subject: "x", Text: `R$ {{printf "%.2f" .nome}}`},
+		"printf no html": {Subject: "x", Text: "x", HTML: `<a href="/{{.ok}}">R$ {{printf "%.2f" .nome}}</a>`},
 	} {
 		if _, err := Render(tpl, d); !errors.Is(err, ErrMissingVariable) || !strings.Contains(err.Error(), "cliente.cpf, nome") {
 			t.Errorf("%s: %v", campo, err)
@@ -144,9 +146,18 @@ func TestValorNullNaoChegaAoDestinatario(t *testing.T) {
 	if _, err := RenderWhatsApp(w, d); !errors.Is(err, ErrMissingVariable) {
 		t.Errorf("whatsapp: %v", err)
 	}
-	// Campo opcional: null é falso, e o template decide o que mostrar.
-	r, err := Render(Template{Subject: "x", Text: `{{if .nome}}Olá, {{.nome}}{{else}}Olá{{end}} {{or .nome "cliente"}}`}, d)
-	if err != nil || r.Text != "Olá cliente" {
-		t.Fatalf("opcional: %q %v", r.Text, err)
+	// Campo opcional: o template decide o que mostrar no lugar do null.
+	for fonte, esperado := range map[string]string{
+		`{{if .nome}}Olá, {{.nome}}{{else}}Olá{{end}}`: "Olá",
+		`{{or .nome "cliente"}}`:                       "cliente",
+		`{{with .nome}}{{.}}{{else}}-{{end}}`:          "-",
+		`{{if eq .nome "Ana"}}a{{else}}b{{end}}`:       "b",
+		`{{if ne .nome "Ana"}}a{{end}}`:                "a",
+		`{{range .nome}}x{{end}}{{.ok}}`:               "sim",
+	} {
+		r, err := Render(Template{Subject: "x", Text: fonte, HTML: fonte}, d)
+		if err != nil || r.Text != esperado || r.HTML != esperado {
+			t.Errorf("%s: %q %q %v", fonte, r.Text, r.HTML, err)
+		}
 	}
 }

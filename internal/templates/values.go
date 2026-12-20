@@ -5,6 +5,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	texttemplate "text/template"
 )
 
 // number imprime números do JSON como a pessoa os escreveria. O encoding/json
@@ -17,16 +18,6 @@ import (
 type number float64
 
 func (n number) String() string { return strconv.FormatFloat(float64(n), 'f', -1, 64) }
-
-// null representa um valor null do JSON. Sendo uma lista vazia, é falso em
-// {{if}}, {{with}} e {{or}} (é assim que um template trata um campo opcional),
-// mas imprimir o valor deixa a marca nullMark na saída, e o pedido é recusado em
-// vez de mandar "<no value>" ao destinatário.
-type null []struct{}
-
-const nullMark = "notificaValorNulo7f3a9c"
-
-func (null) String() string { return nullMark }
 
 // normalize prepara os dados para o template sem alterar o original e devolve
 // os caminhos dos campos null, para a mensagem de erro.
@@ -44,7 +35,7 @@ func normalizeValue(v any, path string, nulls *[]string) any {
 	switch v := v.(type) {
 	case nil:
 		*nulls = append(*nulls, path)
-		return null(nil)
+		return nil
 	case float64:
 		return number(v)
 	case map[string]any:
@@ -63,11 +54,31 @@ func normalizeValue(v any, path string, nulls *[]string) any {
 	return v
 }
 
-// checkNulls recusa a saída em que um valor null foi impresso.
+// checkNulls recusa a saída em que um null foi impresso: {{.x}} escreve
+// "<no value>" e {{printf "%.2f" .x}}, "%!f(<nil>)". O null segue valendo em
+// {{if}}, {{or}}, {{with}} e {{eq}}, que é como um template trata campo opcional.
 func checkNulls(out string, nulls []string) error {
-	if len(nulls) == 0 || !strings.Contains(out, nullMark) {
+	if len(nulls) == 0 || !strings.Contains(out, "<no value>") && !strings.Contains(out, "<nil>") {
 		return nil
 	}
 	return fmt.Errorf("%w: o template imprime um campo que veio null (%s); mande um valor ou trate com {{if}}",
 		ErrMissingVariable, strings.Join(nulls, ", "))
+}
+
+// checkNullsHTML faz a mesma checagem no HTML. O html/template apaga o
+// "<no value>" em silêncio, então a fonte é executada também como texto, só para
+// ver o que seria impresso; o resultado é descartado.
+func checkNullsHTML(source string, data map[string]any, nulls []string) error {
+	if len(nulls) == 0 {
+		return nil
+	}
+	t, err := texttemplate.New("html").Option("missingkey=error").Parse(source)
+	if err != nil {
+		return fmt.Errorf("%w: %v", ErrInvalid, err)
+	}
+	var buf strings.Builder
+	if err := t.Execute(&buf, data); err != nil {
+		return fmt.Errorf("%w: %v", ErrInvalid, err)
+	}
+	return checkNulls(buf.String(), nulls)
 }

@@ -211,6 +211,9 @@ func Render(t Template, data map[string]any) (Rendered, error) {
 		if r.HTML, err = exec(func() error { return p.html.Execute(&buf, data) }); err != nil {
 			return Rendered{}, err
 		}
+		if err := checkNullsHTML(t.HTML, data, nulls); err != nil {
+			return Rendered{}, err
+		}
 	}
 	return r, nil
 }
