@@ -184,8 +184,16 @@ func (w *sendWorker) recordSent(ctx context.Context, m messages.Message, provide
 	return river.JobCancel(fmt.Errorf("envio %s feito mas não registrado: %w", m.ID, err))
 }
 
-// Timeout de um envio (o SMTP já tem o seu; este é o teto do job).
-func (w *sendWorker) Timeout(*river.Job[SendArgs]) time.Duration { return time.Minute }
+// sendTimeout é o teto do job: a conversa SMTP, a espera pelo aceite
+// (mailer.DefaultAcceptTimeout) e a gravação do resultado.
+const sendTimeout = 2 * time.Minute
+
+// StopTimeout é quanto o encerramento espera pelos envios em andamento. Cobre a
+// espera pelo aceite do SMTP: matar o processo ali reenviaria o e-mail depois.
+const StopTimeout = 80 * time.Second
+
+// Timeout de um envio (o SMTP já tem os seus; este é o teto do job).
+func (w *sendWorker) Timeout(*river.Job[SendArgs]) time.Duration { return sendTimeout }
 
 func (w *sendWorker) Work(ctx context.Context, job *river.Job[SendArgs]) error {
 	m, t, err := w.store.Delivery(ctx, job.Args.MessageID)

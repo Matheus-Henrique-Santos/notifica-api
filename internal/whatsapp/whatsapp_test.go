@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"unicode/utf8"
 )
 
 const token = "EAAG-segredo-do-cliente"
@@ -69,6 +70,7 @@ func TestSendClassifiesErrors(t *testing.T) {
 		{"HTTP 429 tenta de novo", 429, `{"error":{"message":"Too many requests","code":130429}}`, false},
 		{"limite de taxa com HTTP 400 tenta de novo", 400, `{"error":{"message":"Rate limit hit","code":80007}}`, false},
 		{"5xx sem corpo tenta de novo", 503, ``, false},
+		{"2xx sem id não repete (a Meta já aceitou)", 200, `{"messages":[]}`, true},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -165,5 +167,15 @@ func TestSealer(t *testing.T) {
 	}
 	if _, err := NewSealer("curta"); err == nil {
 		t.Fatal("chave curta aceita")
+	}
+}
+
+// Um erro cortado no meio de um caractere não poderia ser gravado no banco.
+func TestErroLongoContinuaUTF8(t *testing.T) {
+	for n := 295; n <= 302; n++ {
+		c := fakeGraph(t, 400, `{"error":{"message":"`+strings.Repeat("a", n)+`ção inválida","code":100}}`, nil)
+		if _, err := c.Send(context.Background(), cred, lembrete); err == nil || !utf8.ValidString(err.Error()) {
+			t.Fatalf("n=%d: %q", n, err)
+		}
 	}
 }
