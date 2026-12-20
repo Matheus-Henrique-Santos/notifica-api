@@ -186,7 +186,7 @@ func (s *Store) RecordWebhookAttempt(ctx context.Context, id, status string, cod
 		        attempts = GREATEST(attempts, $5), updated_at = now(),
 		        delivered_at = CASE WHEN $2 = 'delivered' THEN now() END
 		 WHERE id = $1 AND status = 'pending'`,
-		id, status, codeArg, errText, attempt)
+		id, status, codeArg, cleanText(errText), attempt)
 	if err != nil {
 		return fmt.Errorf("store: registrar entrega de webhook: %w", err)
 	}

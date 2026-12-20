@@ -131,7 +131,7 @@ func serve(log *slog.Logger) error {
 		return err
 	}
 	defer func() {
-		stopCtx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		stopCtx, cancel := context.WithTimeout(context.Background(), queue.StopTimeout)
 		defer cancel()
 		if err := q.Stop(stopCtx); err != nil {
 			log.Warn("fila: parada forçada", "err", err)

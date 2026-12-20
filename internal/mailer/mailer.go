@@ -33,6 +33,11 @@ type Email struct {
 	Unsubscribe string
 }
 
+// DefaultAcceptTimeout é o prazo padrão da resposta ao fim do corpo.
+const DefaultAcceptTimeout = 60 * time.Second
+
+const quitTimeout = 2 * time.Second
+
 // Sender envia um e-mail.
 type Sender interface {
 	Send(ctx context.Context, e Email) error
@@ -44,7 +49,12 @@ type SMTP struct {
 	Port     int
 	Username string
 	Password string
-	Timeout  time.Duration
+	// Timeout cobre a conversa até o corpo ser enviado (padrão 30 s).
+	Timeout time.Duration
+	// AcceptTimeout é quanto esperar pela resposta ao fim do corpo (padrão 60 s).
+	// É maior de propósito: nessa hora o servidor passa antivírus e antispam, e
+	// desistir antes da resposta faz a fila reenviar um e-mail que pode ter saído.
+	AcceptTimeout time.Duration
 }
 
 // Send entrega o e-mail (conexão por envio; a fila da fase C reaproveita).
@@ -64,6 +74,10 @@ func (s SMTP) Send(ctx context.Context, e Email) error {
 	timeout := s.Timeout
 	if timeout == 0 {
 		timeout = 30 * time.Second
+	}
+	accept := s.AcceptTimeout
+	if accept == 0 {
+		accept = DefaultAcceptTimeout
 	}
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
@@ -107,10 +121,15 @@ func (s SMTP) Send(ctx context.Context, e Email) error {
 	if _, err := w.Write(msg); err != nil {
 		return fmt.Errorf("mailer: corpo: %w", err)
 	}
+	_ = conn.SetDeadline(time.Now().Add(accept))
 	if err := w.Close(); err != nil {
 		return fmt.Errorf("mailer: fim do DATA: %w", err)
 	}
-	return c.Quit()
+	// O servidor já aceitou a mensagem: um erro no QUIT (conexão fechada, demora)
+	// não é falha de envio. Devolvê-lo faria a fila mandar o mesmo e-mail de novo.
+	_ = conn.SetDeadline(time.Now().Add(quitTimeout))
+	_ = c.Quit()
+	return nil
 }
 
 // unsubscribeHeader aceita só URL http(s) absoluta e sem caracteres que

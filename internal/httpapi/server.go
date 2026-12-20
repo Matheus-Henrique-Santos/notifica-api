@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/Matheus-Henrique-Santos/notifica-api/internal/apikey"
 	"github.com/Matheus-Henrique-Santos/notifica-api/internal/clients"
@@ -32,6 +33,7 @@ type Store interface {
 	SaveTemplate(ctx context.Context, clientID string, t templates.Template) (saved templates.Template, created bool, err error)
 	LatestTemplate(ctx context.Context, clientID, name string) (templates.Template, error)
 	MessageByID(ctx context.Context, clientID, id string) (messages.Message, error)
+	MessageByDedupeKey(ctx context.Context, clientID, key string) (messages.Message, error)
 	UpsertRecipient(ctx context.Context, clientID string, r recipients.Recipient) (saved recipients.Recipient, created bool, err error)
 	Recipient(ctx context.Context, clientID, externalID string) (recipients.Recipient, error)
 	UpdatePreferences(ctx context.Context, clientID, externalID string, p recipients.PreferencesPatch) (recipients.Recipient, error)
@@ -155,7 +157,7 @@ func newHandler(d Deps) (http.Handler, []string) {
 	}
 	mux.Handle("/v1/", s.authenticate(v1))
 
-	return s.recoverer(s.accessLog(mux)), rs.patterns
+	return s.recoverer(s.accessLog(validPath(mux))), rs.patterns
 }
 
 // ClientFrom devolve o cliente autenticado da requisição.
@@ -252,6 +254,24 @@ func (s *server) accessLog(next http.Handler) http.Handler {
 		}
 		s.log.Info("http", "method", r.Method, "path", r.URL.Path, "status", rec.status, "ms", time.Since(inicio).Milliseconds())
 	})
+}
+
+// validPath responde 404 a caminho com U+0000 ou bytes que não são UTF-8 (ex.:
+// /v1/recipients/%FF): nada com esse nome existe, e o PostgreSQL recusaria a
+// consulta, o que viraria um 500.
+func validPath(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !validText(r.URL.Path) {
+			writeProblem(w, http.StatusNotFound, "not_found", "caminho com caracteres inválidos")
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+// validText diz se o PostgreSQL consegue guardar o texto.
+func validText(s string) bool {
+	return utf8.ValidString(s) && strings.IndexByte(s, 0) < 0
 }
 
 func (s *server) recoverer(next http.Handler) http.Handler {

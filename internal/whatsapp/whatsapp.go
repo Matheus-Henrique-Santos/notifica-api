@@ -17,6 +17,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 // DefaultGraphVersion é a versão da Graph API usada quando WHATSAPP_GRAPH_VERSION não é informada.
@@ -202,7 +203,9 @@ func (c *Cloud) Send(ctx context.Context, cred Credentials, m Message) (string, 
 			} `json:"messages"`
 		}
 		if err := json.Unmarshal(raw, &ok); err != nil || len(ok.Messages) == 0 || ok.Messages[0].ID == "" {
-			return "", &Error{Status: resp.StatusCode, Message: "resposta da Graph API sem id da mensagem", Retryable: true}
+			// 2xx quer dizer que a Meta aceitou: repetir mandaria a mensagem duas
+			// vezes. Sem o id não há como confirmar, então a falha é definitiva.
+			return "", &Error{Status: resp.StatusCode, Message: "a Graph API aceitou o pedido, mas respondeu sem o id da mensagem; não foi repetido para não duplicar"}
 		}
 		return ok.Messages[0].ID, nil
 	}
@@ -235,6 +238,9 @@ func redact(s, secret string) string {
 func truncate(s string, n int) string {
 	if len(s) <= n {
 		return s
+	}
+	for n > 0 && !utf8.RuneStart(s[n]) {
+		n-- // não corta no meio de um caractere: o banco recusa UTF-8 inválido
 	}
 	return s[:n] + "…"
 }

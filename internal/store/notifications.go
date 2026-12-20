@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 
 	"github.com/jackc/pgx/v5"
 
@@ -204,6 +205,7 @@ func (s *Store) RecordSent(ctx context.Context, id, providerID string, attempt i
 }
 
 func (s *Store) recordAttempt(ctx context.Context, id, status, errText, providerID string, attempt int) error {
+	errText = cleanText(errText)
 	err := pgx.BeginFunc(ctx, s.Pool, func(tx pgx.Tx) error {
 		m, err := scanMessage(tx.QueryRow(ctx,
 			`UPDATE messages SET status = $2, error = $3, attempts = GREATEST(attempts, $4), updated_at = now(),
@@ -232,6 +234,24 @@ func (s *Store) recordAttempt(ctx context.Context, id, status, errText, provider
 		return fmt.Errorf("store: registrar tentativa: %w", err)
 	}
 	return nil
+}
+
+// cleanText deixa um texto que veio de fora (resposta do SMTP, da Meta ou do
+// receptor do webhook) aceitável para o PostgreSQL, que recusa UTF-8 inválido e
+// U+0000. Sem isso, um "550 Usuário" em Latin-1 impede gravar a falha e a
+// mensagem fica queued para sempre.
+func cleanText(s string) string {
+	return strings.ReplaceAll(strings.ToValidUTF8(s, "?"), "\x00", "?")
+}
+
+// MessageByDedupeKey devolve a mensagem que já usou a chave neste cliente.
+func (s *Store) MessageByDedupeKey(ctx context.Context, clientID, key string) (messages.Message, error) {
+	m, err := scanMessage(s.Pool.QueryRow(ctx,
+		`SELECT `+messageColumns+` FROM messages WHERE client_id = $1 AND dedupe_key = $2`, clientID, key))
+	if err != nil && !errors.Is(err, messages.ErrNotFound) {
+		return messages.Message{}, fmt.Errorf("store: ler mensagem pela dedupe_key: %w", err)
+	}
+	return m, err
 }
 
 // ChannelOptedOut diz se o destinatário cadastrado desligou o canal (descadastro

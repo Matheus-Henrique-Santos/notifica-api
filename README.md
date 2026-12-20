@@ -13,7 +13,7 @@ Nasceu de uma necessidade repetida nos meus projetos: lembretes de agendamento d
 | Banco | PostgreSQL 17 + pgx v5 | Fonte da verdade e, na fase C, também a fila (River) — outbox transacional sem Redis. |
 | Migrations | goose, embutidas no binário | `notifica migrate` ou `AUTO_MIGRATE=true`; não depende de arquivos no servidor. |
 | E-mail | `net/smtp` + `mime/multipart` da biblioteca padrão | Texto + HTML (multipart/alternative), quoted-printable; com usuário configurado exige STARTTLS antes de autenticar. |
-| Templates | `text/template` (assunto/texto) e `html/template` (HTML) | HTML escapa as variáveis; variável faltando é erro 422, nunca `<no value>`. |
+| Templates | `text/template` (assunto/texto) e `html/template` (HTML) | HTML escapa as variáveis; variável faltando, ou `null` impresso, é erro 422, nunca `<no value>` (campo opcional: `{{if .campo}}`). Números saem por extenso; ids acima de 2^53 devem ir como texto. |
 | Autenticação | Chave de API por cliente (`Bearer nt_…`) | Só o SHA-256 da chave fica no banco; escopos por chave; clientes isolados entre si. |
 | Erros | RFC 9457 (`application/problem+json`) com `code` estável | O cliente trata pelo código, não pelo texto. |
 | Testes | `go test` + Testcontainers (PostgreSQL real) | Constraint e migration testadas no banco de verdade, não em mock. |
@@ -83,7 +83,7 @@ O e-mail aparece no Mailpit em http://localhost:8095. Mudar o conteúdo do templ
 
 - O `POST /v1/messages` valida e renderiza na hora (erro de template volta `422` já) e responde `202 queued`; o envio sai da fila [River](https://riverqueue.com) no próprio PostgreSQL. A mensagem e o job são gravados **na mesma transação**: não existe pedido aceito sem envio agendado.
 - Falha no SMTP → nova tentativa com backoff exponencial, até **5 tentativas**; esgotou → `failed` com o último erro. Acompanhe por `GET /v1/messages/{id}` (`attempts`, `error`).
-- `dedupe_key` (até 128 caracteres, única por cliente) — ou o header `Idempotency-Key`, quando o corpo não traz — evita envio duplicado: repetir o pedido devolve `200` com a mensagem original, mesmo com pedidos simultâneos.
+- `dedupe_key` (até 128 caracteres, única por cliente) — ou o header `Idempotency-Key`, quando o corpo não traz — evita envio duplicado: repetir o pedido devolve `200` com a mensagem original, mesmo com pedidos simultâneos. Vale mesmo que, entre um e outro, o `send_at` tenha passado ou o template tenha mudado; o `send_at` da repetição é ignorado (fica o agendamento original).
 - `send_at` (RFC 3339, no futuro e em até 30 dias) agenda o envio: `"send_at":"2026-12-24T09:00:00-03:00"`.
 
 ```bash

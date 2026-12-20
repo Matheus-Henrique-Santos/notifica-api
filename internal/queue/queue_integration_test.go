@@ -33,6 +33,9 @@ func (f *fakeMail) Send(_ context.Context, e mailer.Email) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.tries[e.To]++
+	if strings.HasPrefix(e.To, "latin1@") {
+		return errors.New("550 Usu\xe1rio inexistente") // resposta em Latin-1
+	}
 	if n := f.falhas[e.To]; n < 0 || f.tries[e.To] <= n {
 		return errors.New("421 servidor ocupado")
 	}
@@ -161,6 +164,17 @@ func TestFilaIntegracao(t *testing.T) {
 		}
 		m = esperar(t, s, c.ID, m.ID)
 		if m.Status != messages.StatusSent || m.Attempts != 3 || len(mail.enviados("instavel@exemplo.com")) != 1 {
+			t.Fatalf("mensagem: %+v", m)
+		}
+	})
+
+	t.Run("erro fora do UTF-8 → failed com o motivo, não queued para sempre", func(t *testing.T) {
+		m, _, err := q.Enqueue(ctx, pedido("latin1@exemplo.com"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		m = esperar(t, s, c.ID, m.ID)
+		if m.Status != messages.StatusFailed || m.Error != "550 Usu?rio inexistente" {
 			t.Fatalf("mensagem: %+v", m)
 		}
 	})
