@@ -12,7 +12,7 @@ import (
 	"strings"
 )
 
-// Header é o nome do cabeçalho W3C de entrada (e o que o serviço repassa).
+// Header é o nome do cabeçalho W3C de entrada.
 const Header = "traceparent"
 
 // SpanContext identifica um trecho (span) dentro de um rastreio.
@@ -72,6 +72,12 @@ func Parse(v string) (sc SpanContext, ok bool) {
 	trace, span, flags := v[3:35], v[36:52], v[53:55]
 	if !isHex(trace) || !isHex(span) || !isHex(flags) || allZero(trace) || allZero(span) {
 		return SpanContext{}, false
+	}
+	// Emitimos a versão 00: dos bits de flags só o "sampled" é definido nela.
+	if b, _ := hex.DecodeString(flags); b[0]&1 == 1 {
+		flags = "01"
+	} else {
+		flags = "00"
 	}
 	return SpanContext{TraceID: trace, SpanID: span, Flags: flags}, true
 }

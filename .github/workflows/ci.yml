@@ -184,6 +184,7 @@ jobs:
             [ "$(curl -fsS "localhost:8090/v1/messages/$id" -H "$H" | jq -r .status)" = sent ] && break
             sleep 0.5
           done
+          curl -fsS "localhost:8090/v1/messages/$id" -H "$H" | jq -e '.status == "sent"'
           docker compose logs --no-log-prefix api > api.log
           # O pedido HTTP e o envio feito pelo worker saem com o trace_id do chamador.
           grep '"msg":"http"' api.log | grep '"path":"/v1/messages"' | grep '"trace_id":"4bf92f3577b34da6a3ce929d0e0e4736"' > /dev/null

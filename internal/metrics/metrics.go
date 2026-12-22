@@ -28,8 +28,11 @@ const (
 
 var (
 	channels = []string{"email", "whatsapp"}
-	results  = []string{ResultSent, ResultRetry, ResultFailed, ResultSuppressed, ResultUncertain}
-	// Estados do River que ainda vão (ou podem) rodar.
+	// Séries expostas: os canais conhecidos e "other" (canal novo sem rótulo próprio).
+	channelSeries = []string{"email", "whatsapp", "other"}
+	results       = []string{ResultSent, ResultRetry, ResultFailed, ResultSuppressed, ResultUncertain}
+	// Estados do River que ainda vão (ou podem) rodar (a consulta em
+	// store.QueueJobs filtra os mesmos).
 	jobStates = []string{"available", "scheduled", "running", "retryable"}
 	jobKinds  = []string{"send_message", "deliver_webhook"}
 	// Limites do histograma de duração do envio, em segundos.
@@ -113,10 +116,13 @@ func (r *Registry) Handler() http.Handler {
 			http.Error(w, "método não permitido", http.StatusMethodNotAllowed)
 			return
 		}
-		var b strings.Builder
-		r.write(req.Context(), &b)
 		w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
 		w.Header().Set("Cache-Control", "no-store")
+		if req.Method == http.MethodHead {
+			return // sem consultar o banco
+		}
+		var b strings.Builder
+		r.write(req.Context(), &b)
 		_, _ = io.WriteString(w, b.String())
 	})
 }
@@ -125,14 +131,14 @@ func (r *Registry) write(ctx context.Context, b *strings.Builder) {
 	r.mu.Lock()
 	b.WriteString("# HELP notifica_send_attempts_total Tentativas de envio por canal e resultado.\n")
 	b.WriteString("# TYPE notifica_send_attempts_total counter\n")
-	for _, ch := range channels {
+	for _, ch := range channelSeries {
 		for _, res := range results {
 			fmt.Fprintf(b, "notifica_send_attempts_total{channel=%q,result=%q} %d\n", ch, res, r.sends[[2]string{ch, res}])
 		}
 	}
 	b.WriteString("# HELP notifica_send_duration_seconds Tempo de resposta do provedor (SMTP ou WhatsApp) por envio.\n")
 	b.WriteString("# TYPE notifica_send_duration_seconds histogram\n")
-	for _, ch := range channels {
+	for _, ch := range channelSeries {
 		h := r.dur[ch]
 		if h == nil {
 			h = &histogram{counts: make([]uint64, len(buckets))}
@@ -172,9 +178,3 @@ func (r *Registry) write(ctx context.Context, b *strings.Builder) {
 }
 
 func formatFloat(f float64) string { return fmt.Sprintf("%g", f) }
-
-// JobStates são os estados contados pela métrica de fila (para a consulta).
-func JobStates() []string { return slices.Clone(jobStates) }
-
-// JobKinds são os tipos de job contados pela métrica de fila (para a consulta).
-func JobKinds() []string { return slices.Clone(jobKinds) }

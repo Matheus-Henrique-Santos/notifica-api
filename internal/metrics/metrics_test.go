@@ -34,7 +34,7 @@ func TestCountersHistogramAndQueue(t *testing.T) {
 	r.Send("email", ResultSent)
 	r.Send("email", ResultSent)
 	r.Send("whatsapp", ResultFailed)
-	r.Send("sms", "algo-novo") // fora do conjunto → other, sem criar série nova exposta
+	r.Send("sms", "algo-novo") // fora do conjunto → other, sem criar série nova
 	r.ObserveSend("email", 30*time.Millisecond)
 	r.ObserveSend("email", 3*time.Second)
 	r.ObserveSend("email", 2*time.Minute)
@@ -43,6 +43,7 @@ func TestCountersHistogramAndQueue(t *testing.T) {
 		`notifica_send_attempts_total{channel="email",result="sent"} 2`,
 		`notifica_send_attempts_total{channel="whatsapp",result="failed"} 1`,
 		`notifica_send_attempts_total{channel="whatsapp",result="sent"} 0`,
+		`notifica_send_duration_seconds_count{channel="other"} 0`,
 		`notifica_send_duration_seconds_bucket{channel="email",le="0.05"} 1`,
 		`notifica_send_duration_seconds_bucket{channel="email",le="2.5"} 1`,
 		`notifica_send_duration_seconds_bucket{channel="email",le="5"} 2`,

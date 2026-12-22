@@ -18,8 +18,11 @@ func TestParse(t *testing.T) {
 		t.Fatalf("String() = %q", sc.String())
 	}
 	// Versão futura com campo a mais é aceita (a especificação manda ler os 4 primeiros).
-	if _, valid := Parse("01-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01-extra"); !valid {
-		t.Fatal("versão futura com campo extra deveria ser aceita")
+	if sc, valid := Parse("01-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-ff-extra"); !valid || sc.Flags != "01" {
+		t.Fatalf("versão futura com campo extra: %+v %v (flags só com o bit sampled)", sc, valid)
+	}
+	if sc, _ := Parse("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-02"); sc.Flags != "00" {
+		t.Fatalf("bit desconhecido sem sampled deveria virar 00, veio %q", sc.Flags)
 	}
 	invalidos := []string{
 		"",

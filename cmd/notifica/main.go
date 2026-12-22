@@ -185,7 +185,8 @@ func serve(log *slog.Logger) error {
 		mux := http.NewServeMux()
 		mux.Handle("/metrics", reg.Handler())
 		metricsSrv = &http.Server{Addr: cfg.MetricsAddr, Handler: mux,
-			ReadHeaderTimeout: 5 * time.Second, WriteTimeout: 10 * time.Second, MaxHeaderBytes: 8 << 10}
+			ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 5 * time.Second, WriteTimeout: 10 * time.Second,
+			IdleTimeout: 60 * time.Second, MaxHeaderBytes: 8 << 10}
 		go func() {
 			log.Info("métricas ouvindo", "endereco", cfg.MetricsAddr)
 			if err := metricsSrv.ListenAndServe(); !errors.Is(err, http.ErrServerClosed) {
