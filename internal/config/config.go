@@ -9,6 +9,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"time"
 )
 
 // Config reúne as variáveis de ambiente do serviço.
@@ -43,6 +44,12 @@ type Config struct {
 	// WebhookAllowPrivate aceita webhooks em http:// e rede local (receptor no
 	// próprio PC). Padrão true fora de production; recusado em production (SSRF).
 	WebhookAllowPrivate bool
+
+	// Fila: envios simultâneos, teto por cliente (0 = metade dos workers) e
+	// intervalo da varredura de mensagens presas.
+	QueueWorkers          int
+	QueueClientMaxRunning int
+	QueueSweepInterval    time.Duration
 }
 
 // devUnsubscribeSecret só vale fora de production (lá UNSUBSCRIBE_SECRET é obrigatório).
@@ -108,6 +115,20 @@ func Load(getenv func(string) string) (Config, error) {
 		c.SMTPPort = n
 	}
 	var err error
+	if c.QueueWorkers, err = intRange(getenv, "QUEUE_WORKERS", 10, 1, 500); err != nil {
+		return c, err
+	}
+	if c.QueueClientMaxRunning, err = intRange(getenv, "QUEUE_CLIENT_MAX_RUNNING", 0, 0, c.QueueWorkers); err != nil {
+		return c, err
+	}
+	c.QueueSweepInterval = 5 * time.Minute
+	if v := strings.TrimSpace(getenv("QUEUE_SWEEP_INTERVAL")); v != "" {
+		d, err := time.ParseDuration(v)
+		if err != nil || d < 10*time.Second || d > 24*time.Hour {
+			return c, fmt.Errorf("config: QUEUE_SWEEP_INTERVAL deve ser uma duração entre 10s e 24h (ex.: 5m), veio %q", v)
+		}
+		c.QueueSweepInterval = d
+	}
 	if c.DevSeed, err = parseBool(getenv, "DEV_SEED"); err != nil {
 		return c, err
 	}
@@ -175,6 +196,19 @@ func orDefault(v, def string) string {
 		return def
 	}
 	return v
+}
+
+// intRange lê um inteiro opcional entre lo e hi (vazio = def).
+func intRange(getenv func(string) string, name string, def, lo, hi int) (int, error) {
+	v := strings.TrimSpace(getenv(name))
+	if v == "" {
+		return def, nil
+	}
+	n, err := strconv.Atoi(v)
+	if err != nil || n < lo || n > hi {
+		return 0, fmt.Errorf("config: %s deve ser um inteiro entre %d e %d, veio %q", name, lo, hi, v)
+	}
+	return n, nil
 }
 
 func parseBool(getenv func(string) string, name string) (bool, error) {

@@ -85,6 +85,9 @@ O e-mail aparece no Mailpit em http://localhost:8095. Mudar o conteúdo do templ
 - Falha no SMTP → nova tentativa com backoff exponencial, até **5 tentativas**; esgotou → `failed` com o último erro. Acompanhe por `GET /v1/messages/{id}` (`attempts`, `error`).
 - `dedupe_key` (até 128 caracteres, única por cliente) — ou o header `Idempotency-Key`, quando o corpo não traz — evita envio duplicado: repetir o pedido devolve `200` com a mensagem original, mesmo com pedidos simultâneos. Vale mesmo que, entre um e outro, o `send_at` tenha passado ou o template tenha mudado; o `send_at` da repetição é ignorado (fica o agendamento original).
 - `send_at` (RFC 3339, no futuro e em até 30 dias) agenda o envio: `"send_at":"2026-12-24T09:00:00-03:00"`.
+- **Fila justa entre clientes:** um sistema que despeja milhares de mensagens não segura os outros. Cada cliente tem um teto de envios simultâneos (`QUEUE_CLIENT_MAX_RUNNING`, padrão metade dos workers), e quem tem mais de 100 mensagens na fila passa a entrar com prioridade menor, então a mensagem avulsa de outro cliente sai logo.
+- **Horário de silêncio e descadastro valem até o último momento:** são conferidos no pedido, de novo na hora do envio e em cada nova tentativa (a janela pode ter mudado, e o backoff pode cair dentro dela); dentro da janela o envio é adiado sem gastar tentativa.
+- **Nenhuma mensagem presa em `queued`:** uma varredura (a cada `QUEUE_SWEEP_INTERVAL`) recoloca na fila a mensagem que perdeu o job sem gravar o resultado, no máximo 3 vezes antes de virar `failed`. A que estava sendo enviada quando o banco caiu pode já ter saído: essa não é reenviada, vai para o log de erro para conferência no provedor.
 
 ```bash
 curl http://localhost:8090/v1/messages -H "$H" -H 'content-type: application/json' -H 'Idempotency-Key: os-42-lembrete' \
@@ -264,6 +267,9 @@ A pasta `validacao/<data>/` (fora do Git) guarda `relatorio.md`, `resultado.json
 | `WHATSAPP_APP_SECRET` | vazio (valor dev fora de production) | App Secret da Meta; confere o `X-Hub-Signature-256` do callback (vazio em produção = callback desligado) |
 | `WHATSAPP_VERIFY_TOKEN` | vazio (valor dev fora de production) | token do desafio `hub.verify_token` ao cadastrar o callback |
 | `WEBHOOK_ALLOW_PRIVATE` | `true` fora de production | aceita webhooks em `http://` e rede local; recusado em production |
+| `QUEUE_WORKERS` | `10` | envios simultâneos por instância |
+| `QUEUE_CLIENT_MAX_RUNNING` | metade de `QUEUE_WORKERS` | teto de envios simultâneos de um mesmo cliente (no máximo `QUEUE_WORKERS`) |
+| `QUEUE_SWEEP_INTERVAL` | `5m` | intervalo da varredura de mensagens presas (10s a 24h) |
 | `WHATSAPP_GRAPH_VERSION` / `WHATSAPP_GRAPH_URL` | `v23.0` / `https://graph.facebook.com` | versão e endereço da Graph API |
 
 ## Desenvolvimento
@@ -285,7 +291,7 @@ internal/mailer       # montagem MIME e envio SMTP
 internal/messages     # mensagem e estados
 internal/optout       # token HMAC do link de descadastro
 internal/recipients   # destinatários, canais e horário de silêncio (fuso IANA)
-internal/queue        # River: job de envio, tentativas e backoff
+internal/queue        # River: job de envio, tentativas, backoff, fila justa e varredura
 internal/store        # pgx + migrations goose embutidas
 internal/templates    # validação e renderização (texto e HTML com escape)
 ```
