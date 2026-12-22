@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 
@@ -209,6 +210,7 @@ func (s *Store) recordAttempt(ctx context.Context, id, status, errText, provider
 	err := pgx.BeginFunc(ctx, s.Pool, func(tx pgx.Tx) error {
 		m, err := scanMessage(tx.QueryRow(ctx,
 			`UPDATE messages SET status = $2, error = $3, attempts = GREATEST(attempts, $4), updated_at = now(),
+			        in_flight_since = NULL,
 			        sent_at = CASE WHEN $2 = 'sent' THEN now() END,
 			        provider_message_id = COALESCE(NULLIF($5, ''), provider_message_id)
 			 WHERE id = $1 AND status = 'queued'
@@ -254,21 +256,162 @@ func (s *Store) MessageByDedupeKey(ctx context.Context, clientID, key string) (m
 	return m, err
 }
 
-// ChannelOptedOut diz se o destinatário cadastrado desligou o canal (descadastro
-// ou preferência) — conferido de novo na hora do envio, porque a mensagem pode
-// ter ficado na fila (send_at, horário de silêncio, retentativas) depois do pedido.
-func (s *Store) ChannelOptedOut(ctx context.Context, clientID, externalID, channel string) (bool, error) {
-	var ligado bool
-	err := s.Pool.QueryRow(ctx,
-		`SELECT CASE $3 WHEN 'email' THEN email_enabled WHEN 'whatsapp' THEN whatsapp_enabled ELSE push_enabled END
-		 FROM recipients WHERE client_id = $1 AND external_id = $2`, clientID, externalID, channel).Scan(&ligado)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return false, nil
-	}
+// Claim é o resultado de ClaimSend.
+type Claim int
+
+const (
+	ClaimOK        Claim = iota // marcada: pode enviar
+	ClaimFinished               // já saiu de queued (job repetido): não envia
+	ClaimUncertain              // uma tentativa anterior começou e não gravou o resultado
+)
+
+// ClaimSend marca a mensagem como "em envio" logo antes de chamar o provedor.
+// A marca só some quando o resultado é gravado (recordAttempt). Se ela já está
+// lá, uma tentativa anterior parou no meio (processo morto, banco fora depois
+// do aceite): o provedor pode ter entregue, e reenviar duplicaria — nem a nova
+// tentativa do River nem a varredura reenviam essa mensagem.
+func (s *Store) ClaimSend(ctx context.Context, id string) (Claim, error) {
+	tag, err := s.Pool.Exec(ctx,
+		`UPDATE messages SET in_flight_since = now() WHERE id = $1 AND status = 'queued' AND in_flight_since IS NULL`, id)
 	if err != nil {
-		return false, fmt.Errorf("store: ler preferência do destinatário: %w", err)
+		return 0, fmt.Errorf("store: marcar envio: %w", err)
 	}
-	return !ligado, nil
+	if tag.RowsAffected() == 1 {
+		return ClaimOK, nil
+	}
+	var status string
+	err = s.Pool.QueryRow(ctx, `SELECT status FROM messages WHERE id = $1`, id).Scan(&status)
+	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+		return 0, fmt.Errorf("store: marcar envio: %w", err)
+	}
+	if status == messages.StatusQueued {
+		return ClaimUncertain, nil
+	}
+	return ClaimFinished, nil
+}
+
+// DueBacklog conta as mensagens queued do cliente já no horário de envio, até
+// limit (contagem com teto: barata mesmo com milhares na fila).
+func (s *Store) DueBacklog(ctx context.Context, tx pgx.Tx, clientID string, limit int) (int, error) {
+	var n int
+	err := tx.QueryRow(ctx,
+		`SELECT count(*) FROM (SELECT 1 FROM messages
+		  WHERE client_id = $1 AND status = 'queued' AND (send_at IS NULL OR send_at <= now())
+		  LIMIT $2) t`, clientID, limit).Scan(&n)
+	if err != nil {
+		return 0, fmt.Errorf("store: contar fila do cliente: %w", err)
+	}
+	return n, nil
+}
+
+// RunningAhead conta os envios do cliente que estão rodando e começaram antes
+// deste job (ordem: início da tentativa, depois id). Jobs pegos juntos no mesmo
+// lote empatam no início e desempatam pelo id: só os primeiros seguem, nunca
+// mais que o teto, e nenhum fica esperando por outro que também esperaria.
+func (s *Store) RunningAhead(ctx context.Context, clientID string, attemptedAt time.Time, jobID int64) (int, error) {
+	var n int
+	err := s.Pool.QueryRow(ctx,
+		`SELECT count(*) FROM river_job
+		  WHERE state = 'running' AND kind = 'send_message'
+		    AND args @> jsonb_build_object('client_id', $1::text)
+		    AND (attempted_at, id) < ($2, $3)
+		    AND attempted_at > now() - make_interval(secs => $4)`, clientID, attemptedAt, jobID, staleRunning.Seconds()).Scan(&n)
+	if err != nil {
+		return 0, fmt.Errorf("store: contar envios do cliente: %w", err)
+	}
+	return n, nil
+}
+
+// staleRunning: job "running" há mais que isso é de uma réplica que morreu (o
+// teto do job de envio é 2 min) e não ocupa o teto do cliente até o River resgatá-lo.
+const staleRunning = 3 * time.Minute
+
+// SweepResult resume uma varredura de mensagens presas.
+type SweepResult struct {
+	Requeued  int      // voltaram para a fila com job novo
+	GaveUp    int      // passaram do teto de reenfileiramentos e viraram failed
+	Uncertain []string // marcadas "em envio" sem job: podem ter saído, ficam para conciliação manual
+}
+
+// SweepQueued procura mensagens queued, paradas há mais de minAge, sem nenhum
+// job vivo no River (o job foi descartado, cancelado ou apagado sem o status
+// final ter sido gravado) e chama enqueue para cada uma na mesma transação.
+// Uma varredura por vez (trava consultiva) e FOR UPDATE SKIP LOCKED: duas
+// réplicas nunca criam dois jobs para a mesma mensagem.
+func (s *Store) SweepQueued(ctx context.Context, minAge time.Duration, limit, maxRequeue int, enqueue EnqueueFunc) (SweepResult, error) {
+	var res SweepResult
+	err := pgx.BeginFunc(ctx, s.Pool, func(tx pgx.Tx) error {
+		var ok bool
+		if err := tx.QueryRow(ctx, `SELECT pg_try_advisory_xact_lock(hashtextextended('notifica/sweep-queued', 0))`).Scan(&ok); err != nil || !ok {
+			return err
+		}
+		rows, err := tx.Query(ctx,
+			`SELECT m.id::text, m.in_flight_since IS NOT NULL, m.requeued FROM messages m
+			  WHERE m.status = 'queued' AND m.updated_at < now() - make_interval(secs => $1)
+			    AND (m.send_at IS NULL OR m.send_at <= now())
+			    AND (m.in_flight_since IS NULL OR m.in_flight_since > now() - interval '1 day')
+			    AND NOT EXISTS (
+			        SELECT 1 FROM river_job j
+			         WHERE j.kind = 'send_message' AND j.args @> jsonb_build_object('message_id', m.id::text)
+			           AND j.state IN ('available', 'pending', 'retryable', 'running', 'scheduled'))
+			  ORDER BY m.in_flight_since IS NOT NULL, m.updated_at LIMIT $2
+			  FOR UPDATE OF m SKIP LOCKED`, minAge.Seconds(), limit)
+		if err != nil {
+			return err
+		}
+		type cand struct {
+			id       string
+			inFlight bool
+			requeued int
+		}
+		var cands []cand
+		for rows.Next() {
+			var c cand
+			if err := rows.Scan(&c.id, &c.inFlight, &c.requeued); err != nil {
+				rows.Close()
+				return err
+			}
+			cands = append(cands, c)
+		}
+		rows.Close()
+		if err := rows.Err(); err != nil {
+			return err
+		}
+		for _, c := range cands {
+			switch {
+			case c.inFlight:
+				res.Uncertain = append(res.Uncertain, c.id)
+			case c.requeued >= maxRequeue:
+				m, err := scanMessage(tx.QueryRow(ctx,
+					`UPDATE messages SET status = 'failed', updated_at = now(),
+					        error = 'o envio parou sem resultado ' || (requeued + 1) || ' vezes; desistimos'
+					  WHERE id = $1 RETURNING `+messageColumns, c.id))
+				if err != nil {
+					return err
+				}
+				if err := s.emit(ctx, tx, webhooks.EventFailed, m); err != nil {
+					return err
+				}
+				res.GaveUp++
+			default:
+				m, err := scanMessage(tx.QueryRow(ctx,
+					`UPDATE messages SET requeued = requeued + 1, updated_at = now()
+					  WHERE id = $1 RETURNING `+messageColumns, c.id))
+				if err != nil {
+					return err
+				}
+				if err := enqueue(ctx, tx, m); err != nil {
+					return err
+				}
+				res.Requeued++
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return SweepResult{}, fmt.Errorf("store: varrer mensagens presas: %w", err)
+	}
+	return res, nil
 }
 
 // MessageByID devolve a mensagem se ela for do cliente.

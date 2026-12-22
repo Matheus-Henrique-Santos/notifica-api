@@ -50,6 +50,10 @@ func TestErros(t *testing.T) {
 		{"DATABASE_URL": "postgres://x", "AUTO_MIGRATE": "talvez"},
 		{"DATABASE_URL": "postgres://x", "SMTP_PORT": "0"},
 		{"DATABASE_URL": "postgres://x", "MAIL_FROM": "sem arroba"},
+		{"DATABASE_URL": "postgres://x", "QUEUE_WORKERS": "0"},
+		{"DATABASE_URL": "postgres://x", "QUEUE_WORKERS": "4", "QUEUE_CLIENT_MAX_RUNNING": "5"},
+		{"DATABASE_URL": "postgres://x", "QUEUE_SWEEP_INTERVAL": "1s"},
+		{"DATABASE_URL": "postgres://x", "QUEUE_SWEEP_INTERVAL": "cinco"},
 	}
 	for _, m := range casos {
 		if _, err := Load(env(m)); err == nil {
@@ -107,5 +111,20 @@ func TestAppEnvDesconhecidoRecusado(t *testing.T) {
 		if _, err := Load(env(map[string]string{"DATABASE_URL": "postgres://x", "APP_ENV": appEnv})); err != nil {
 			t.Fatalf("APP_ENV=%q: %v", appEnv, err)
 		}
+	}
+}
+
+func TestFila(t *testing.T) {
+	base := map[string]string{"DATABASE_URL": "postgres://x", "UNSUBSCRIBE_SECRET": strings.Repeat("s", 32)}
+	c, err := Load(env(base))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.QueueWorkers != 10 || c.QueueClientMaxRunning != 0 || c.QueueSweepInterval.String() != "5m0s" {
+		t.Fatalf("padrões da fila: %+v", c)
+	}
+	base["QUEUE_WORKERS"], base["QUEUE_CLIENT_MAX_RUNNING"], base["QUEUE_SWEEP_INTERVAL"] = "20", "3", "30s"
+	if c, err = Load(env(base)); err != nil || c.QueueWorkers != 20 || c.QueueClientMaxRunning != 3 || c.QueueSweepInterval.String() != "30s" {
+		t.Fatalf("fila configurada: %+v %v", c, err)
 	}
 }

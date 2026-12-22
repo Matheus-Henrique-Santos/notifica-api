@@ -119,8 +119,11 @@ func serve(log *slog.Logger) error {
 		Username: cfg.SMTPUsername, Password: cfg.SMTPPassword,
 		Timeout: 10 * time.Second,
 	}, cfg.MailFrom, log, queue.Options{
-		WhatsApp:    wa,
-		WebhookHTTP: webhooks.NewHTTPClient(cfg.WebhookAllowPrivate, 10*time.Second),
+		WhatsApp:         wa,
+		WebhookHTTP:      webhooks.NewHTTPClient(cfg.WebhookAllowPrivate, 10*time.Second),
+		Workers:          cfg.QueueWorkers,
+		ClientMaxRunning: cfg.QueueClientMaxRunning,
+		SweepInterval:    cfg.QueueSweepInterval,
 	})
 	if err != nil {
 		return err

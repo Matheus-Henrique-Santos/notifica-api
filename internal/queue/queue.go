@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"math/rand/v2"
 	"net/http"
 	"time"
 
@@ -18,6 +19,7 @@ import (
 
 	"github.com/Matheus-Henrique-Santos/notifica-api/internal/mailer"
 	"github.com/Matheus-Henrique-Santos/notifica-api/internal/messages"
+	"github.com/Matheus-Henrique-Santos/notifica-api/internal/recipients"
 	"github.com/Matheus-Henrique-Santos/notifica-api/internal/store"
 	"github.com/Matheus-Henrique-Santos/notifica-api/internal/templates"
 	"github.com/Matheus-Henrique-Santos/notifica-api/internal/webhooks"
@@ -31,6 +33,8 @@ const DefaultMaxAttempts = 5
 // fica na mensagem (com a versão do template gravada no pedido).
 type SendArgs struct {
 	MessageID string `json:"message_id"`
+	// ClientID limita os envios simultâneos por cliente (jobs antigos não têm: sem limite).
+	ClientID string `json:"client_id,omitempty"`
 }
 
 // Kind identifica o tipo de job no River.
@@ -40,6 +44,18 @@ func (SendArgs) Kind() string { return "send_message" }
 type Options struct {
 	Workers     int // envios simultâneos (padrão 10)
 	MaxAttempts int // padrão DefaultMaxAttempts
+	// ClientMaxRunning é o teto de envios simultâneos de um mesmo cliente
+	// (padrão metade de Workers; < 0 = sem teto). Quem passa do teto espera
+	// ~1 s fora da fila, e os workers livres atendem os outros clientes.
+	ClientMaxRunning int
+	// BacklogStep: com mais que isso na fila, as mensagens novas do cliente
+	// entram com prioridade menor (2; mais que 10× → 3). Padrão 100.
+	BacklogStep int
+	// SweepInterval é o intervalo da varredura de mensagens presas (padrão 5 min;
+	// < 0 desliga). SweepMinAge é quanto uma mensagem fica parada antes de ser
+	// considerada (padrão 1 min; < 0 = qualquer idade).
+	SweepInterval time.Duration
+	SweepMinAge   time.Duration
 	// RetryBase, se > 0, troca o backoff padrão do River (attempt^4 s) por
 	// RetryBase × attempt² — usado nos testes para não esperar minutos.
 	RetryBase time.Duration
@@ -54,7 +70,16 @@ type Queue struct {
 	store  *store.Store
 	client *river.Client[pgx.Tx]
 	max    int
+	step   int
+	minAge time.Duration
+	log    *slog.Logger
 }
+
+// MaxRequeue é quantas vezes a varredura recoloca uma mensagem na fila antes de desistir.
+const MaxRequeue = 3
+
+// sweepBatch é o máximo de mensagens tratadas por varredura.
+const sweepBatch = 500
 
 // New monta o cliente River com o worker de envio (ainda sem processar: ver Start).
 func New(s *store.Store, mail mailer.Sender, from string, log *slog.Logger, o Options) (*Queue, error) {
@@ -64,8 +89,26 @@ func New(s *store.Store, mail mailer.Sender, from string, log *slog.Logger, o Op
 	if o.MaxAttempts <= 0 {
 		o.MaxAttempts = DefaultMaxAttempts
 	}
+	if o.ClientMaxRunning == 0 {
+		o.ClientMaxRunning = max(1, o.Workers/2)
+	}
+	if o.BacklogStep <= 0 {
+		o.BacklogStep = 100
+	}
+	if o.SweepInterval == 0 {
+		o.SweepInterval = 5 * time.Minute
+	}
+	if o.SweepMinAge == 0 {
+		o.SweepMinAge = time.Minute
+	}
+	o.SweepMinAge = max(0, o.SweepMinAge) // < 0 = qualquer idade (testes)
+	q := &Queue{store: s, max: o.MaxAttempts, step: o.BacklogStep, minAge: o.SweepMinAge, log: log}
 	workers := river.NewWorkers()
-	if err := river.AddWorkerSafely(workers, &sendWorker{store: s, mail: mail, from: from, log: log, whatsapp: o.WhatsApp}); err != nil {
+	if err := river.AddWorkerSafely(workers, &sendWorker{store: s, mail: mail, from: from, log: log, whatsapp: o.WhatsApp,
+		clientMax: o.ClientMaxRunning}); err != nil {
+		return nil, err
+	}
+	if err := river.AddWorkerSafely(workers, &sweepWorker{q: q}); err != nil {
 		return nil, err
 	}
 	if o.WebhookHTTP == nil {
@@ -75,10 +118,23 @@ func New(s *store.Store, mail mailer.Sender, from string, log *slog.Logger, o Op
 		return nil, err
 	}
 	cfg := &river.Config{
-		Queues:      map[string]river.QueueConfig{river.QueueDefault: {MaxWorkers: o.Workers}},
+		Queues: map[string]river.QueueConfig{
+			river.QueueDefault: {MaxWorkers: o.Workers},
+			queueMaintenance:   {MaxWorkers: 1},
+		},
 		Workers:     workers,
 		MaxAttempts: o.MaxAttempts,
 		Logger:      log,
+	}
+	if o.SweepInterval > 0 {
+		// Periódico: só o líder (uma réplica) agenda; a trava no banco cobre o resto.
+		cfg.PeriodicJobs = []*river.PeriodicJob{river.NewPeriodicJob(
+			river.PeriodicInterval(o.SweepInterval),
+			func() (river.JobArgs, *river.InsertOpts) {
+				return SweepArgs{}, &river.InsertOpts{Queue: queueMaintenance, MaxAttempts: 1}
+			},
+			&river.PeriodicJobOpts{RunOnStart: true},
+		)}
 	}
 	if o.RetryBase > 0 {
 		cfg.RetryPolicy = quadraticRetry{base: o.RetryBase}
@@ -89,7 +145,8 @@ func New(s *store.Store, mail mailer.Sender, from string, log *slog.Logger, o Op
 	}
 	// Eventos de status geram entregas de webhook na mesma transação; o job sai junto.
 	s.SetDeliveryScheduler(scheduleWebhooks(c))
-	return &Queue{store: s, client: c, max: o.MaxAttempts}, nil
+	q.client = c
+	return q, nil
 }
 
 // Start começa a processar a fila (retorna logo; o trabalho segue em goroutines).
@@ -101,14 +158,71 @@ func (q *Queue) Stop(ctx context.Context) error { return q.client.Stop(ctx) }
 // Enqueue grava a mensagem e o job juntos. Com dedupe_key repetida devolve a
 // mensagem original (created=false) sem criar job.
 func (q *Queue) Enqueue(ctx context.Context, m messages.Message) (messages.Message, bool, error) {
-	return q.store.InsertMessage(ctx, m, func(ctx context.Context, tx pgx.Tx, saved messages.Message) error {
-		opts := &river.InsertOpts{MaxAttempts: q.max}
-		if saved.SendAt != nil {
-			opts.ScheduledAt = *saved.SendAt
-		}
-		_, err := q.client.InsertTx(ctx, tx, SendArgs{MessageID: saved.ID}, opts)
+	return q.store.InsertMessage(ctx, m, q.insertJob)
+}
+
+// insertJob agenda o envio da mensagem na transação dela. Cliente com muita
+// coisa na fila recebe prioridade menor: as mensagens dos outros passam na frente.
+func (q *Queue) insertJob(ctx context.Context, tx pgx.Tx, m messages.Message) error {
+	n, err := q.store.DueBacklog(ctx, tx, m.ClientID, 10*q.step+1)
+	if err != nil {
 		return err
-	})
+	}
+	opts := &river.InsertOpts{MaxAttempts: q.max, Priority: priorityFor(n, q.step)}
+	if m.SendAt != nil {
+		opts.ScheduledAt = *m.SendAt
+	}
+	_, err = q.client.InsertTx(ctx, tx, SendArgs{MessageID: m.ID, ClientID: m.ClientID}, opts)
+	return err
+}
+
+// priorityFor: 1 (a mais alta do River) até step mensagens na fila do cliente,
+// 2 até 10×step, 3 depois disso.
+func priorityFor(backlog, step int) int {
+	switch {
+	case backlog <= step:
+		return 1
+	case backlog <= 10*step:
+		return 2
+	}
+	return 3
+}
+
+// Sweep recoloca na fila as mensagens queued que perderam o job (descartado,
+// cancelado ou apagado sem gravar o status final). Mensagem marcada "em envio"
+// não volta: pode já ter saído, e reenviar duplicaria. Depois de MaxRequeue
+// voltas a mensagem vira failed.
+func (q *Queue) Sweep(ctx context.Context) (store.SweepResult, error) {
+	res, err := q.store.SweepQueued(ctx, q.minAge, sweepBatch, MaxRequeue, q.insertJob)
+	if err != nil {
+		return res, err
+	}
+	if res.Requeued > 0 || res.GaveUp > 0 {
+		q.log.Warn("varredura: mensagens sem job", "recolocadas", res.Requeued, "desistidas", res.GaveUp)
+	}
+	if len(res.Uncertain) > 0 {
+		q.log.Error("varredura: mensagens que podem ter saído sem registro; confira no provedor antes de reenviar",
+			"quantidade", len(res.Uncertain), "mensagens", res.Uncertain)
+	}
+	return res, nil
+}
+
+const queueMaintenance = "maintenance"
+
+// SweepArgs é o job periódico da varredura.
+type SweepArgs struct{}
+
+// Kind identifica o job da varredura.
+func (SweepArgs) Kind() string { return "sweep_queued" }
+
+type sweepWorker struct {
+	river.WorkerDefaults[SweepArgs]
+	q *Queue
+}
+
+func (w *sweepWorker) Work(ctx context.Context, _ *river.Job[SweepArgs]) error {
+	_, err := w.q.Sweep(ctx)
+	return err
 }
 
 type sendWorker struct {
@@ -118,6 +232,13 @@ type sendWorker struct {
 	from     string
 	log      *slog.Logger
 	whatsapp WhatsAppSender
+	// clientMax é o teto de envios simultâneos por cliente (< 0 = sem teto).
+	clientMax int
+}
+
+// clientSnooze é a espera de quem passou do teto do cliente (com um pouco de sorteio).
+func clientSnooze() time.Duration {
+	return time.Second + time.Duration(rand.Int64N(int64(500*time.Millisecond)))
 }
 
 // prepare renderiza a mensagem do canal e devolve o envio pronto para disparar;
@@ -196,6 +317,15 @@ const StopTimeout = 80 * time.Second
 func (w *sendWorker) Timeout(*river.Job[SendArgs]) time.Duration { return sendTimeout }
 
 func (w *sendWorker) Work(ctx context.Context, job *river.Job[SendArgs]) error {
+	if job.Args.ClientID != "" && w.clientMax > 0 && job.AttemptedAt != nil {
+		ahead, err := w.store.RunningAhead(ctx, job.Args.ClientID, *job.AttemptedAt, job.ID)
+		if err != nil {
+			return err
+		}
+		if ahead >= w.clientMax {
+			return river.JobSnooze(clientSnooze()) // não conta como tentativa
+		}
+	}
 	m, t, err := w.store.Delivery(ctx, job.Args.MessageID)
 	if errors.Is(err, messages.ErrNotFound) {
 		return river.JobCancel(fmt.Errorf("mensagem %s não existe", job.Args.MessageID))
@@ -207,13 +337,21 @@ func (w *sendWorker) Work(ctx context.Context, job *river.Job[SendArgs]) error {
 		return nil // já finalizada (entrega repetida do job): não envia de novo
 	}
 	if m.RecipientID != "" {
-		// Descadastro depois do pedido vale para o que ainda está na fila (opt-out/LGPD).
-		desligado, err := w.store.ChannelOptedOut(ctx, m.ClientID, m.RecipientID, m.Channel)
-		if err != nil {
+		dest, err := w.store.Recipient(ctx, m.ClientID, m.RecipientID)
+		switch {
+		case errors.Is(err, recipients.ErrNotFound):
+		case err != nil:
 			return err
-		}
-		if desligado {
+		case !dest.Channels.Enabled(m.Channel):
+			// Descadastro depois do pedido vale para o que ainda está na fila (opt-out/LGPD).
 			return w.store.RecordAttempt(ctx, m.ID, messages.StatusSuppressed, "o destinatário desligou o canal antes do envio", job.Attempt)
+		default:
+			// Horário de silêncio conferido de novo no envio e em cada nova tentativa:
+			// a janela pode ter mudado, e o backoff pode cair dentro dela.
+			now := time.Now()
+			if next := recipients.NextAllowed(now, dest.Location(), dest.Quiet); next.After(now) {
+				return river.JobSnooze(next.Sub(now))
+			}
 		}
 	}
 	// Renderiza a versão gravada no pedido, não a mais nova do template.
@@ -224,6 +362,17 @@ func (w *sendWorker) Work(ctx context.Context, job *river.Job[SendArgs]) error {
 		}
 		return river.JobCancel(err)
 	}
+	switch claim, err := w.store.ClaimSend(ctx, m.ID); {
+	case err != nil:
+		return err
+	case claim == store.ClaimFinished:
+		return nil // outra execução finalizou a mensagem
+	case claim == store.ClaimUncertain:
+		// Uma tentativa anterior parou entre o envio e o registro: o provedor pode
+		// ter entregue. Não reenviamos; fica queued para conferência manual.
+		w.log.Error("tentativa anterior sem resultado; sem reenvio para não duplicar", "message", m.ID, "attempt", job.Attempt)
+		return river.JobCancel(fmt.Errorf("mensagem %s com envio anterior sem resultado", m.ID))
+	}
 	providerID, sendErr := send(ctx)
 	if sendErr == nil {
 		return w.recordSent(ctx, m, providerID, job.Attempt)
@@ -231,7 +380,7 @@ func (w *sendWorker) Work(ctx context.Context, job *river.Job[SendArgs]) error {
 	if whatsapp.IsPermanent(sendErr) {
 		// Recusa definitiva da Meta (número sem WhatsApp, template inexistente…): não adianta repetir.
 		w.log.Warn("envio recusado", "message", m.ID, "err", sendErr)
-		if err := w.store.RecordAttempt(context.WithoutCancel(ctx), m.ID, messages.StatusFailed, sendErr.Error(), job.Attempt); err != nil {
+		if err := w.recordFailure(ctx, m.ID, messages.StatusFailed, sendErr.Error(), job.Attempt); err != nil {
 			return errors.Join(sendErr, err)
 		}
 		return river.JobCancel(sendErr)
@@ -241,11 +390,28 @@ func (w *sendWorker) Work(ctx context.Context, job *river.Job[SendArgs]) error {
 		status = messages.StatusFailed
 	}
 	w.log.Warn("envio falhou", "message", m.ID, "attempt", job.Attempt, "max", job.MaxAttempts, "err", sendErr)
-	// Grava o erro mesmo se o ctx do job venceu.
-	recCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-	defer cancel()
-	if err := w.store.RecordAttempt(recCtx, m.ID, status, sendErr.Error(), job.Attempt); err != nil {
+	if err := w.recordFailure(ctx, m.ID, status, sendErr.Error(), job.Attempt); err != nil {
 		return errors.Join(sendErr, err)
 	}
 	return sendErr
+}
+
+// recordFailure grava a falha do envio (e limpa a marca "em envio"), com
+// algumas tentativas e um contexto próprio, como recordSent: se a marca ficasse
+// por uma queda curta do banco, a nova tentativa acharia que o envio pode ter
+// saído e não reenviaria uma mensagem que com certeza não saiu.
+func (w *sendWorker) recordFailure(ctx context.Context, id, status, errText string, attempt int) error {
+	var err error
+	for i := 0; i < persistAttempts; i++ {
+		if i > 0 {
+			time.Sleep(persistBackoff * time.Duration(i))
+		}
+		recCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		err = w.store.RecordAttempt(recCtx, id, status, errText, attempt)
+		cancel()
+		if err == nil {
+			return nil
+		}
+	}
+	return err
 }
