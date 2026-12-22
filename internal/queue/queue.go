@@ -362,8 +362,16 @@ func (w *sendWorker) Work(ctx context.Context, job *river.Job[SendArgs]) error {
 		}
 		return river.JobCancel(err)
 	}
-	if ok, err := w.store.ClaimSend(ctx, m.ID); err != nil || !ok {
-		return err // !ok: outra execução finalizou a mensagem
+	switch claim, err := w.store.ClaimSend(ctx, m.ID); {
+	case err != nil:
+		return err
+	case claim == store.ClaimFinished:
+		return nil // outra execução finalizou a mensagem
+	case claim == store.ClaimUncertain:
+		// Uma tentativa anterior parou entre o envio e o registro: o provedor pode
+		// ter entregue. Não reenviamos; fica queued para conferência manual.
+		w.log.Error("tentativa anterior sem resultado; sem reenvio para não duplicar", "message", m.ID, "attempt", job.Attempt)
+		return river.JobCancel(fmt.Errorf("mensagem %s com envio anterior sem resultado", m.ID))
 	}
 	providerID, sendErr := send(ctx)
 	if sendErr == nil {

@@ -87,7 +87,7 @@ O e-mail aparece no Mailpit em http://localhost:8095. Mudar o conteúdo do templ
 - `send_at` (RFC 3339, no futuro e em até 30 dias) agenda o envio: `"send_at":"2026-12-24T09:00:00-03:00"`.
 - **Fila justa entre clientes:** um sistema que despeja milhares de mensagens não segura os outros. Cada cliente tem um teto de envios simultâneos (`QUEUE_CLIENT_MAX_RUNNING`, padrão metade dos workers), e quem tem mais de 100 mensagens na fila passa a entrar com prioridade menor, então a mensagem avulsa de outro cliente sai logo.
 - **Horário de silêncio e descadastro valem até o último momento:** são conferidos no pedido, de novo na hora do envio e em cada nova tentativa (a janela pode ter mudado, e o backoff pode cair dentro dela); dentro da janela o envio é adiado sem gastar tentativa.
-- **Nenhuma mensagem presa em `queued`:** uma varredura (a cada `QUEUE_SWEEP_INTERVAL`) recoloca na fila a mensagem que perdeu o job sem gravar o resultado, no máximo 3 vezes antes de virar `failed`. A que estava sendo enviada quando o banco caiu pode já ter saído: essa não é reenviada, vai para o log de erro para conferência no provedor.
+- **Nenhuma mensagem presa em `queued`:** uma varredura (a cada `QUEUE_SWEEP_INTERVAL`) recoloca na fila a mensagem que perdeu o job sem gravar o resultado, no máximo 3 vezes antes de virar `failed`. A que estava sendo enviada quando o processo ou o banco caiu pode já ter saído: essa não é reenviada (nem pela varredura nem pela nova tentativa), fica `queued` e vai para o log de erro para conferência no provedor.
 
 ```bash
 curl http://localhost:8090/v1/messages -H "$H" -H 'content-type: application/json' -H 'Idempotency-Key: os-42-lembrete' \

@@ -173,6 +173,9 @@ func TestVarreduraDeMensagensPresas(t *testing.T) {
 	duvida := enfileirar(t, q, pedidoAviso(c, "duvida@t.test", ""))
 	cansada := enfileirar(t, q, pedidoAviso(c, "cansada@t.test", ""))
 	viva := enfileirar(t, q, pedidoAviso(c, "viva@t.test", ""))
+	// Job vivo, mas uma tentativa anterior parou entre o envio e o registro
+	// (processo morto; o River devolve o job): a nova tentativa não reenvia.
+	retomada := enfileirar(t, q, pedidoAviso(c, "retomada@t.test", ""))
 
 	exec := func(sql string, args ...any) {
 		t.Helper()
@@ -185,7 +188,7 @@ func TestVarreduraDeMensagensPresas(t *testing.T) {
 		exec(`UPDATE river_job SET state = 'discarded', finalized_at = now() WHERE `+jobDe, id)
 	}
 	exec(`DELETE FROM river_job WHERE `+jobDe, apagada.ID)
-	exec(`UPDATE messages SET in_flight_since = now() WHERE id = $1`, duvida.ID)
+	exec(`UPDATE messages SET in_flight_since = now() WHERE id = ANY($1::uuid[])`, []string{duvida.ID, retomada.ID})
 	exec(`UPDATE messages SET requeued = $2 WHERE id = $1`, cansada.ID, MaxRequeue)
 
 	res, err := q.Sweep(ctx)
@@ -212,14 +215,30 @@ func TestVarreduraDeMensagensPresas(t *testing.T) {
 			t.Fatalf("%s: %+v", m.Recipient, got)
 		}
 	}
+	for {
+		var state string
+		if err := s.Pool.QueryRow(ctx, `SELECT state::text FROM river_job WHERE `+jobDe, retomada.ID).Scan(&state); err != nil {
+			t.Fatal(err)
+		}
+		if state == "cancelled" {
+			break
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
 	time.Sleep(300 * time.Millisecond)
-	for to, want := range map[string]int{"descartada@t.test": 1, "apagada@t.test": 1, "viva@t.test": 1, "duvida@t.test": 0, "cansada@t.test": 0} {
+	for to, want := range map[string]int{"descartada@t.test": 1, "apagada@t.test": 1, "viva@t.test": 1, "duvida@t.test": 0, "cansada@t.test": 0, "retomada@t.test": 0} {
 		if got := mail.count(func(m map[string]int) int { return m[to] }); got != want {
 			t.Errorf("%s: %d envios, queria %d", to, got, want)
 		}
 	}
-	if m, _ := s.MessageByID(ctx, c.ID, duvida.ID); m.Status != messages.StatusQueued {
-		t.Fatalf("mensagem em dúvida mudou sozinha: %+v", m)
+	for _, id := range []string{duvida.ID, retomada.ID} {
+		if m, _ := s.MessageByID(ctx, c.ID, id); m.Status != messages.StatusQueued {
+			t.Fatalf("mensagem em dúvida mudou sozinha: %+v", m)
+		}
+	}
+	// Na varredura seguinte, a retomada (agora sem job vivo) também fica de fora.
+	if res, err := q.Sweep(ctx); err != nil || res.Requeued != 0 || len(res.Uncertain) != 2 {
+		t.Fatalf("3ª varredura: %+v %v", res, err)
 	}
 }
 
