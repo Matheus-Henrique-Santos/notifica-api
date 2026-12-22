@@ -15,6 +15,7 @@ import (
 	"github.com/Matheus-Henrique-Santos/notifica-api/internal/optout"
 	"github.com/Matheus-Henrique-Santos/notifica-api/internal/recipients"
 	"github.com/Matheus-Henrique-Santos/notifica-api/internal/templates"
+	"github.com/Matheus-Henrique-Santos/notifica-api/internal/tracing"
 	"github.com/Matheus-Henrique-Santos/notifica-api/internal/whatsapp"
 )
 
@@ -331,6 +332,7 @@ func (s *server) postMessage(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
+	msg.Traceparent = tracing.From(r.Context()).String()
 	m, created, err := s.queue.Enqueue(r.Context(), msg)
 	if err != nil {
 		s.internal(w, "enfileirar mensagem", err)

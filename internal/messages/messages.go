@@ -44,6 +44,9 @@ type Message struct {
 	SentAt          *time.Time
 	DeliveredAt     *time.Time // confirmação de entrega do provedor (WhatsApp)
 	ReadAt          *time.Time // confirmação de leitura do provedor (WhatsApp)
+	// Traceparent é o contexto W3C do pedido que criou a mensagem: o envio feito
+	// pelo worker continua o mesmo rastreio. Não vai para a resposta da API.
+	Traceparent string
 }
 
 // MaxDedupeKey é o tamanho máximo de dedupe_key / Idempotency-Key.

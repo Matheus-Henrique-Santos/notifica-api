@@ -128,3 +128,24 @@ func TestFila(t *testing.T) {
 		t.Fatalf("fila configurada: %+v %v", c, err)
 	}
 }
+
+func TestMetricsAddr(t *testing.T) {
+	segredo := strings.Repeat("s", 32)
+	base := func(v string) map[string]string {
+		return map[string]string{"DATABASE_URL": "postgres://x", "UNSUBSCRIBE_SECRET": segredo, "METRICS_ADDR": v}
+	}
+	c, err := Load(env(base("")))
+	if err != nil || c.MetricsAddr != "" {
+		t.Fatalf("padrão deveria ser desligado: %q %v", c.MetricsAddr, err)
+	}
+	for _, ok := range []string{":9464", "0.0.0.0:9464", "127.0.0.1:9100"} {
+		if c, err := Load(env(base(ok))); err != nil || c.MetricsAddr != ok {
+			t.Errorf("METRICS_ADDR=%q: %q %v", ok, c.MetricsAddr, err)
+		}
+	}
+	for _, bad := range []string{"9464", ":0", ":http", "host:", ":8090", ":70000"} {
+		if _, err := Load(env(base(bad))); err == nil || !strings.Contains(err.Error(), "METRICS_ADDR") {
+			t.Errorf("METRICS_ADDR=%q deveria ser recusado, veio %v", bad, err)
+		}
+	}
+}

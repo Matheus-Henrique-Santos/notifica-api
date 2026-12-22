@@ -19,6 +19,7 @@ import (
 	"github.com/Matheus-Henrique-Santos/notifica-api/internal/optout"
 	"github.com/Matheus-Henrique-Santos/notifica-api/internal/recipients"
 	"github.com/Matheus-Henrique-Santos/notifica-api/internal/templates"
+	"github.com/Matheus-Henrique-Santos/notifica-api/internal/tracing"
 )
 
 // ClientStore encontra o cliente ativo dono do hash de uma chave.
@@ -157,7 +158,7 @@ func newHandler(d Deps) (http.Handler, []string) {
 	}
 	mux.Handle("/v1/", s.authenticate(v1))
 
-	return s.recoverer(s.accessLog(validPath(mux))), rs.patterns
+	return traced(s.recoverer(s.accessLog(validPath(mux)))), rs.patterns
 }
 
 // ClientFrom devolve o cliente autenticado da requisição.
@@ -170,7 +171,7 @@ func (s *server) health(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
 	defer cancel()
 	if err := s.db.Ping(ctx); err != nil {
-		s.log.Warn("health: banco indisponível", "err", err)
+		s.log.WarnContext(r.Context(), "health: banco indisponível", "err", err)
 		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"status": "down", "database": "down"})
 		return
 	}
@@ -205,7 +206,7 @@ func (s *server) authenticate(next http.Handler) http.Handler {
 			unauthorized(w, "chave de API inválida ou revogada")
 			return
 		case err != nil:
-			s.log.Error("auth: falha ao consultar cliente", "err", err, "key", apikey.Display(key))
+			s.log.ErrorContext(r.Context(), "auth: falha ao consultar cliente", "err", err, "key", apikey.Display(key))
 			writeProblem(w, http.StatusServiceUnavailable, "unavailable", "tente novamente em instantes")
 			return
 		}
@@ -252,7 +253,7 @@ func (s *server) accessLog(next http.Handler) http.Handler {
 		if r.URL.Path == "/health" {
 			return
 		}
-		s.log.Info("http", "method", r.Method, "path", r.URL.Path, "status", rec.status, "ms", time.Since(inicio).Milliseconds())
+		s.log.InfoContext(r.Context(), "http", "method", r.Method, "path", r.URL.Path, "status", rec.status, "ms", time.Since(inicio).Milliseconds())
 	})
 }
 
@@ -281,10 +282,20 @@ func (s *server) recoverer(next http.Handler) http.Handler {
 				if v == http.ErrAbortHandler {
 					panic(v)
 				}
-				s.log.Error("panic", "value", v, "path", r.URL.Path)
+				s.log.ErrorContext(r.Context(), "panic", "value", v, "path", r.URL.Path)
 				writeProblem(w, http.StatusInternalServerError, "internal_error", "")
 			}
 		}()
 		next.ServeHTTP(w, r)
+	})
+}
+
+// traced abre o trecho desta requisição: continua o rastreio do traceparent
+// recebido (W3C) ou começa um novo, e guarda no contexto para os logs e para a
+// mensagem criada levar o rastreio até o worker. Cabeçalho inválido é ignorado.
+func traced(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		parent, _ := tracing.Parse(r.Header.Get(tracing.Header))
+		next.ServeHTTP(w, r.WithContext(tracing.With(r.Context(), parent.Child())))
 	})
 }

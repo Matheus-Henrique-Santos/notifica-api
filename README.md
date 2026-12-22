@@ -163,6 +163,17 @@ docker compose exec api /notifica create-client --name Torque --scopes messages:
 
 A chave aparece uma única vez; guarde-a no `.env` do sistema cliente.
 
+### Rastreio e métricas
+
+- **Rastreio W3C:** o sistema cliente pode mandar o cabeçalho [`traceparent`](https://www.w3.org/TR/trace-context/) no `POST /v1/messages`. O serviço continua esse rastreio (ou começa um novo, se o cabeçalho faltar ou for inválido), grava-o na mensagem e o worker o continua no envio. Toda linha de log JSON escrita no pedido e no envio leva `trace_id` e `span_id`, então um `grep` pelo `trace_id` do sistema cliente mostra o pedido, cada tentativa e o resultado. O valor não volta na resposta da API.
+- **Métricas Prometheus:** com `METRICS_ADDR` (no compose, `:9464`, sem porta publicada) o serviço expõe `GET /metrics` num listener separado, para ficar só na rede interna: `notifica_send_attempts_total{channel,result}` (`sent`, `retry`, `failed`, `suppressed`, `uncertain`), `notifica_send_duration_seconds{channel}` (histograma do tempo do provedor) e `notifica_queue_jobs{kind,state}` (jobs pendentes; `notifica_queue_scrape_ok` diz se o banco respondeu). Nenhum rótulo leva cliente, destinatário ou id de mensagem.
+- Exportar spans para um coletor OpenTelemetry ainda não existe: o rastreio hoje vive nos logs.
+
+```bash
+# a imagem é distroless (sem curl): leia de outro container da rede do compose
+docker run --rm --network notifica-api_default curlimages/curl -s http://api:9464/metrics
+```
+
 ## Imagem Docker
 
 A cada push na `main` com o CI verde, a imagem é publicada no GitHub Container Registry (quando a variável de repositório `GHCR_PUBLISH` está como `true`):
@@ -270,6 +281,7 @@ A pasta `validacao/<data>/` (fora do Git) guarda `relatorio.md`, `resultado.json
 | `QUEUE_WORKERS` | `10` | envios simultâneos por instância |
 | `QUEUE_CLIENT_MAX_RUNNING` | metade de `QUEUE_WORKERS` | teto de envios simultâneos de um mesmo cliente (no máximo `QUEUE_WORKERS`) |
 | `QUEUE_SWEEP_INTERVAL` | `5m` | intervalo da varredura de mensagens presas (10s a 24h) |
+| `METRICS_ADDR` | vazio (desligado; `:9464` no compose) | endereço do `GET /metrics` (Prometheus), num listener separado do da API; não pode usar a porta da API |
 | `WHATSAPP_GRAPH_VERSION` / `WHATSAPP_GRAPH_URL` | `v23.0` / `https://graph.facebook.com` | versão e endereço da Graph API |
 
 ## Desenvolvimento

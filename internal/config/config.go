@@ -4,6 +4,7 @@ package config
 import (
 	"errors"
 	"fmt"
+	"net"
 	"net/mail"
 	"net/url"
 	"os"
@@ -50,6 +51,10 @@ type Config struct {
 	QueueWorkers          int
 	QueueClientMaxRunning int
 	QueueSweepInterval    time.Duration
+
+	// MetricsAddr liga GET /metrics (Prometheus) num listener próprio, para ficar
+	// só na rede interna (ex.: ":9464", sem publicar a porta). Vazio = desligado.
+	MetricsAddr string
 }
 
 // devUnsubscribeSecret só vale fora de production (lá UNSUBSCRIBE_SECRET é obrigatório).
@@ -128,6 +133,16 @@ func Load(getenv func(string) string) (Config, error) {
 			return c, fmt.Errorf("config: QUEUE_SWEEP_INTERVAL deve ser uma duração entre 10s e 24h (ex.: 5m), veio %q", v)
 		}
 		c.QueueSweepInterval = d
+	}
+	if v := strings.TrimSpace(getenv("METRICS_ADDR")); v != "" {
+		_, port, err := net.SplitHostPort(v)
+		if n, perr := strconv.Atoi(port); err != nil || perr != nil || n < 1 || n > 65535 {
+			return c, fmt.Errorf("config: METRICS_ADDR deve ser host:porta ou :porta (ex.: :9464), veio %q", v)
+		}
+		if n, _ := strconv.Atoi(port); n == c.Port {
+			return c, fmt.Errorf("config: METRICS_ADDR não pode usar a porta da API (%d)", c.Port)
+		}
+		c.MetricsAddr = v
 	}
 	if c.DevSeed, err = parseBool(getenv, "DEV_SEED"); err != nil {
 		return c, err

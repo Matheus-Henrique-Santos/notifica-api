@@ -172,6 +172,31 @@ jobs:
           curl -fsS -X POST "$link" -H 'content-type: application/x-www-form-urlencoded' --data 'List-Unsubscribe=One-Click' | grep -q 'Descadastro concluído'
           test "$(curl -s -o /dev/null -w '%{http_code}' -X POST "${link%???}AAA")" = 400
           curl -fsS localhost:8090/v1/messages -H "$H" -H "$J" -d '{"channel":"email","recipient":"cliente-42","template":"aviso","data":{}}' | jq -e '.status == "suppressed"'
+      - name: Rastreio W3C do pedido até o envio e /metrics só na rede interna
+        run: |
+          set -euo pipefail
+          H='Authorization: Bearer nt_dev_matheus_123'
+          J='content-type: application/json'
+          tp=00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01
+          id=$(curl -fsS localhost:8090/v1/messages -H "$H" -H "$J" -H "traceparent: $tp" \
+            -d '{"channel":"email","to":"rastreio@exemplo.com","template":"lembrete","data":{"placa":"RST0A00","nome":"Rui"}}' | jq -r .id)
+          for _ in $(seq 1 60); do
+            [ "$(curl -fsS "localhost:8090/v1/messages/$id" -H "$H" | jq -r .status)" = sent ] && break
+            sleep 0.5
+          done
+          curl -fsS "localhost:8090/v1/messages/$id" -H "$H" | jq -e '.status == "sent"'
+          docker compose logs --no-log-prefix api > api.log
+          # O pedido HTTP e o envio feito pelo worker saem com o trace_id do chamador.
+          grep '"msg":"http"' api.log | grep '"path":"/v1/messages"' | grep '"trace_id":"4bf92f3577b34da6a3ce929d0e0e4736"' > /dev/null
+          grep '"msg":"mensagem enviada"' api.log | grep "\"message\":\"$id\"" | grep '"trace_id":"4bf92f3577b34da6a3ce929d0e0e4736"' > /dev/null
+          # A porta das métricas não está publicada no host...
+          if curl -s --max-time 3 localhost:9464/metrics > /dev/null; then echo "/metrics exposto no host"; exit 1; fi
+          # ...mas responde dentro da rede do compose, sem cliente nem destinatário.
+          docker run --rm --network notifica-api_default curlimages/curl:8.17.0 -fsS http://api:9464/metrics > metrics.txt
+          grep -E '^notifica_send_attempts_total\{channel="email",result="sent"\} [1-9]' metrics.txt
+          grep -q '^notifica_queue_scrape_ok 1$' metrics.txt
+          grep -q '^notifica_send_duration_seconds_count{channel="email"} [1-9]' metrics.txt
+          if grep -E 'exemplo\.com|Matheus|[0-9a-f]{8}-[0-9a-f]{4}-' metrics.txt; then echo "/metrics com dado de cliente"; exit 1; fi
       - name: WhatsApp com o driver fake (template aprovado, fila e caixa de saída)
         run: |
           set -euo pipefail

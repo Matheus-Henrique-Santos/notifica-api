@@ -57,6 +57,8 @@ services:
       WHATSAPP_VERIFY_TOKEN: ${WHATSAPP_VERIFY_TOKEN:-}
       # Webhooks para http:// e rede local (receptor no próprio PC); vazio = só fora de production.
       WEBHOOK_ALLOW_PRIVATE: ${WEBHOOK_ALLOW_PRIVATE:-}
+      # GET /metrics (Prometheus) só na rede do compose: a porta 9464 não é publicada no PC.
+      METRICS_ADDR: ${METRICS_ADDR:-:9464}
     # Permite entregar webhooks a um receptor rodando no PC (http://host.docker.internal:PORTA).
     extra_hosts:
       - "host.docker.internal:host-gateway"
