@@ -138,12 +138,12 @@ func (s *Store) InsertMessage(ctx context.Context, m messages.Message, enqueue E
 		var err error
 		out, err = scanMessage(tx.QueryRow(ctx,
 			`INSERT INTO messages (client_id, channel, recipient, template_name, template_version, data, status,
-			                       dedupe_key, send_at, recipient_external_id)
-			 VALUES ($1, $2, $3, $4, $5, $6, $7, NULLIF($8, ''), $9, NULLIF($10, ''))
+			                       dedupe_key, send_at, recipient_external_id, traceparent)
+			 VALUES ($1, $2, $3, $4, $5, $6, $7, NULLIF($8, ''), $9, NULLIF($10, ''), NULLIF($11, ''))
 			 ON CONFLICT (client_id, dedupe_key) WHERE dedupe_key IS NOT NULL DO NOTHING
 			 RETURNING `+messageColumns,
 			m.ClientID, m.Channel, m.Recipient, m.Template, m.TemplateVersion, m.Data, m.Status,
-			m.DedupeKey, m.SendAt, m.RecipientID,
+			m.DedupeKey, m.SendAt, m.RecipientID, m.Traceparent,
 		))
 		if errors.Is(err, messages.ErrNotFound) {
 			out, err = scanMessage(tx.QueryRow(ctx,
@@ -175,12 +175,12 @@ func (s *Store) Delivery(ctx context.Context, id string) (messages.Message, temp
 	var row waRow
 	err := s.Pool.QueryRow(ctx,
 		`SELECT m.id::text, m.client_id::text, m.channel, m.recipient, COALESCE(m.recipient_external_id, ''), m.data, m.status,
-		        t.name, t.version, t.subject, t.body_text, t.body_html, t.wa_name, t.wa_language, t.wa_params
+		        COALESCE(m.traceparent, ''), t.name, t.version, t.subject, t.body_text, t.body_html, t.wa_name, t.wa_language, t.wa_params
 		 FROM messages m JOIN templates t
 		   ON t.client_id = m.client_id AND t.name = m.template_name AND t.version = m.template_version
 		 WHERE m.id = $1`, id,
 	).Scan(&m.ID, &m.ClientID, &m.Channel, &m.Recipient, &m.RecipientID, &m.Data, &m.Status,
-		&t.Name, &t.Version, &t.Subject, &t.Text, &t.HTML, &row.name, &row.language, &row.params)
+		&m.Traceparent, &t.Name, &t.Version, &t.Subject, &t.Text, &t.HTML, &row.name, &row.language, &row.params)
 	row.apply(&t)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return messages.Message{}, templates.Template{}, messages.ErrNotFound

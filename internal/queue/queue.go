@@ -19,9 +19,11 @@ import (
 
 	"github.com/Matheus-Henrique-Santos/notifica-api/internal/mailer"
 	"github.com/Matheus-Henrique-Santos/notifica-api/internal/messages"
+	"github.com/Matheus-Henrique-Santos/notifica-api/internal/metrics"
 	"github.com/Matheus-Henrique-Santos/notifica-api/internal/recipients"
 	"github.com/Matheus-Henrique-Santos/notifica-api/internal/store"
 	"github.com/Matheus-Henrique-Santos/notifica-api/internal/templates"
+	"github.com/Matheus-Henrique-Santos/notifica-api/internal/tracing"
 	"github.com/Matheus-Henrique-Santos/notifica-api/internal/webhooks"
 	"github.com/Matheus-Henrique-Santos/notifica-api/internal/whatsapp"
 )
@@ -63,6 +65,8 @@ type Options struct {
 	WhatsApp WhatsAppSender
 	// WebhookHTTP entrega os webhooks; nil = cliente de produção (recusa IP privado).
 	WebhookHTTP *http.Client
+	// Metrics conta os envios por canal e resultado (nil = sem métricas).
+	Metrics *metrics.Registry
 }
 
 // Queue grava e processa os envios.
@@ -105,7 +109,7 @@ func New(s *store.Store, mail mailer.Sender, from string, log *slog.Logger, o Op
 	q := &Queue{store: s, max: o.MaxAttempts, step: o.BacklogStep, minAge: o.SweepMinAge, log: log}
 	workers := river.NewWorkers()
 	if err := river.AddWorkerSafely(workers, &sendWorker{store: s, mail: mail, from: from, log: log, whatsapp: o.WhatsApp,
-		clientMax: o.ClientMaxRunning}); err != nil {
+		clientMax: o.ClientMaxRunning, metrics: o.Metrics}); err != nil {
 		return nil, err
 	}
 	if err := river.AddWorkerSafely(workers, &sweepWorker{q: q}); err != nil {
@@ -234,6 +238,7 @@ type sendWorker struct {
 	whatsapp WhatsAppSender
 	// clientMax é o teto de envios simultâneos por cliente (< 0 = sem teto).
 	clientMax int
+	metrics   *metrics.Registry
 }
 
 // clientSnooze é a espera de quem passou do teto do cliente (com um pouco de sorteio).
@@ -300,7 +305,7 @@ func (w *sendWorker) recordSent(ctx context.Context, m messages.Message, provide
 			return nil
 		}
 	}
-	w.log.Error("mensagem enviada mas não registrada; sem nova tentativa para não duplicar",
+	w.log.ErrorContext(ctx, "mensagem enviada mas não registrada; sem nova tentativa para não duplicar",
 		"message", m.ID, "channel", m.Channel, "provider_id", providerID, "err", err)
 	return river.JobCancel(fmt.Errorf("envio %s feito mas não registrado: %w", m.ID, err))
 }
@@ -336,6 +341,10 @@ func (w *sendWorker) Work(ctx context.Context, job *river.Job[SendArgs]) error {
 	if m.Status != messages.StatusQueued {
 		return nil // já finalizada (entrega repetida do job): não envia de novo
 	}
+	// Continua o rastreio do pedido que criou a mensagem (mensagem antiga, sem
+	// traceparent gravado, ganha um rastreio novo): os logs abaixo levam o trace_id.
+	parent, _ := tracing.Parse(m.Traceparent)
+	ctx = tracing.With(ctx, parent.Child())
 	if m.RecipientID != "" {
 		dest, err := w.store.Recipient(ctx, m.ClientID, m.RecipientID)
 		switch {
@@ -344,7 +353,12 @@ func (w *sendWorker) Work(ctx context.Context, job *river.Job[SendArgs]) error {
 			return err
 		case !dest.Channels.Enabled(m.Channel):
 			// Descadastro depois do pedido vale para o que ainda está na fila (opt-out/LGPD).
-			return w.store.RecordAttempt(ctx, m.ID, messages.StatusSuppressed, "o destinatário desligou o canal antes do envio", job.Attempt)
+			if err := w.store.RecordAttempt(ctx, m.ID, messages.StatusSuppressed, "o destinatário desligou o canal antes do envio", job.Attempt); err != nil {
+				return err
+			}
+			w.metrics.Send(m.Channel, metrics.ResultSuppressed)
+			w.log.InfoContext(ctx, "envio suprimido: canal desligado pelo destinatário", "message", m.ID, "channel", m.Channel)
+			return nil
 		default:
 			// Horário de silêncio conferido de novo no envio e em cada nova tentativa:
 			// a janela pode ter mudado, e o backoff pode cair dentro dela.
@@ -360,6 +374,8 @@ func (w *sendWorker) Work(ctx context.Context, job *river.Job[SendArgs]) error {
 		if rerr := w.store.RecordAttempt(ctx, m.ID, messages.StatusFailed, err.Error(), job.Attempt); rerr != nil {
 			return rerr
 		}
+		w.metrics.Send(m.Channel, metrics.ResultFailed)
+		w.log.WarnContext(ctx, "mensagem não montada", "message", m.ID, "channel", m.Channel, "err", err)
 		return river.JobCancel(err)
 	}
 	switch claim, err := w.store.ClaimSend(ctx, m.ID); {
@@ -370,26 +386,34 @@ func (w *sendWorker) Work(ctx context.Context, job *river.Job[SendArgs]) error {
 	case claim == store.ClaimUncertain:
 		// Uma tentativa anterior parou entre o envio e o registro: o provedor pode
 		// ter entregue. Não reenviamos; fica queued para conferência manual.
-		w.log.Error("tentativa anterior sem resultado; sem reenvio para não duplicar", "message", m.ID, "attempt", job.Attempt)
+		w.metrics.Send(m.Channel, metrics.ResultUncertain)
+		w.log.ErrorContext(ctx, "tentativa anterior sem resultado; sem reenvio para não duplicar", "message", m.ID, "attempt", job.Attempt)
 		return river.JobCancel(fmt.Errorf("mensagem %s com envio anterior sem resultado", m.ID))
 	}
+	inicio := time.Now()
 	providerID, sendErr := send(ctx)
+	w.metrics.ObserveSend(m.Channel, time.Since(inicio))
 	if sendErr == nil {
+		w.metrics.Send(m.Channel, metrics.ResultSent)
+		w.log.InfoContext(ctx, "mensagem enviada", "message", m.ID, "channel", m.Channel, "attempt", job.Attempt,
+			"ms", time.Since(inicio).Milliseconds())
 		return w.recordSent(ctx, m, providerID, job.Attempt)
 	}
 	if whatsapp.IsPermanent(sendErr) {
 		// Recusa definitiva da Meta (número sem WhatsApp, template inexistente…): não adianta repetir.
-		w.log.Warn("envio recusado", "message", m.ID, "err", sendErr)
+		w.metrics.Send(m.Channel, metrics.ResultFailed)
+		w.log.WarnContext(ctx, "envio recusado", "message", m.ID, "err", sendErr)
 		if err := w.recordFailure(ctx, m.ID, messages.StatusFailed, sendErr.Error(), job.Attempt); err != nil {
 			return errors.Join(sendErr, err)
 		}
 		return river.JobCancel(sendErr)
 	}
-	status := messages.StatusQueued
+	status, result := messages.StatusQueued, metrics.ResultRetry
 	if job.Attempt >= job.MaxAttempts {
-		status = messages.StatusFailed
+		status, result = messages.StatusFailed, metrics.ResultFailed
 	}
-	w.log.Warn("envio falhou", "message", m.ID, "attempt", job.Attempt, "max", job.MaxAttempts, "err", sendErr)
+	w.metrics.Send(m.Channel, result)
+	w.log.WarnContext(ctx, "envio falhou", "message", m.ID, "attempt", job.Attempt, "max", job.MaxAttempts, "err", sendErr)
 	if err := w.recordFailure(ctx, m.ID, status, sendErr.Error(), job.Attempt); err != nil {
 		return errors.Join(sendErr, err)
 	}

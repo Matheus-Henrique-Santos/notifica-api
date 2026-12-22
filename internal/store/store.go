@@ -148,3 +148,26 @@ func (s *Store) EnsureDevClient(ctx context.Context, key string) (bool, error) {
 	}
 	return tag.RowsAffected() == 1, nil
 }
+
+// QueueJobs conta os jobs pendentes por tipo e estado (métrica de fila). Só
+// estados ativos: o índice de busca do River começa por state.
+func (s *Store) QueueJobs(ctx context.Context) (map[[2]string]int, error) {
+	rows, err := s.Pool.Query(ctx,
+		`SELECT kind, state::text, count(*) FROM river_job
+		 WHERE state IN ('available', 'scheduled', 'running', 'retryable')
+		 GROUP BY kind, state`)
+	if err != nil {
+		return nil, fmt.Errorf("store: contar fila: %w", err)
+	}
+	defer rows.Close()
+	out := map[[2]string]int{}
+	for rows.Next() {
+		var kind, state string
+		var n int
+		if err := rows.Scan(&kind, &state, &n); err != nil {
+			return nil, err
+		}
+		out[[2]string{kind, state}] = n
+	}
+	return out, rows.Err()
+}

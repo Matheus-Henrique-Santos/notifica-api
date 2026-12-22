@@ -22,15 +22,18 @@ import (
 	"github.com/Matheus-Henrique-Santos/notifica-api/internal/config"
 	"github.com/Matheus-Henrique-Santos/notifica-api/internal/httpapi"
 	"github.com/Matheus-Henrique-Santos/notifica-api/internal/mailer"
+	"github.com/Matheus-Henrique-Santos/notifica-api/internal/metrics"
 	"github.com/Matheus-Henrique-Santos/notifica-api/internal/optout"
 	"github.com/Matheus-Henrique-Santos/notifica-api/internal/queue"
 	"github.com/Matheus-Henrique-Santos/notifica-api/internal/store"
+	"github.com/Matheus-Henrique-Santos/notifica-api/internal/tracing"
 	"github.com/Matheus-Henrique-Santos/notifica-api/internal/webhooks"
 	"github.com/Matheus-Henrique-Santos/notifica-api/internal/whatsapp"
 )
 
 func main() {
-	log := slog.New(slog.NewJSONHandler(os.Stdout, nil))
+	// trace_id e span_id entram em toda linha escrita com o contexto da requisição ou do envio.
+	log := slog.New(tracing.NewLogHandler(slog.NewJSONHandler(os.Stdout, nil)))
 	cmd, args := "serve", os.Args[1:]
 	if len(args) > 0 {
 		cmd, args = args[0], args[1:]
@@ -114,6 +117,7 @@ func serve(log *slog.Logger) error {
 		"callback_de_status", cfg.WhatsAppAppSecret != "")
 	log.Info("webhooks", "rede_interna_permitida", cfg.WebhookAllowPrivate)
 
+	reg := metrics.New(s, log)
 	q, err := queue.New(s, mailer.SMTP{
 		Host: cfg.SMTPHost, Port: cfg.SMTPPort,
 		Username: cfg.SMTPUsername, Password: cfg.SMTPPassword,
@@ -124,6 +128,7 @@ func serve(log *slog.Logger) error {
 		Workers:          cfg.QueueWorkers,
 		ClientMaxRunning: cfg.QueueClientMaxRunning,
 		SweepInterval:    cfg.QueueSweepInterval,
+		Metrics:          reg,
 	})
 	if err != nil {
 		return err
@@ -168,11 +173,27 @@ func serve(log *slog.Logger) error {
 		IdleTimeout:       60 * time.Second,
 		MaxHeaderBytes:    16 << 10,
 	}
-	erros := make(chan error, 1)
+	erros := make(chan error, 2)
 	go func() {
 		log.Info("notifica-api ouvindo", "porta", cfg.Port, "ambiente", cfg.AppEnv)
 		erros <- srv.ListenAndServe()
 	}()
+	// /metrics num listener separado: a porta da API pode ser pública, a das
+	// métricas fica só na rede interna (o compose não a publica).
+	var metricsSrv *http.Server
+	if cfg.MetricsAddr != "" {
+		mux := http.NewServeMux()
+		mux.Handle("/metrics", reg.Handler())
+		metricsSrv = &http.Server{Addr: cfg.MetricsAddr, Handler: mux,
+			ReadHeaderTimeout: 5 * time.Second, WriteTimeout: 10 * time.Second, MaxHeaderBytes: 8 << 10}
+		go func() {
+			log.Info("métricas ouvindo", "endereco", cfg.MetricsAddr)
+			if err := metricsSrv.ListenAndServe(); !errors.Is(err, http.ErrServerClosed) {
+				erros <- fmt.Errorf("métricas: %w", err)
+			}
+		}()
+		defer func() { _ = metricsSrv.Close() }()
+	}
 
 	select {
 	case err := <-erros:
