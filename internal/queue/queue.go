@@ -380,7 +380,7 @@ func (w *sendWorker) Work(ctx context.Context, job *river.Job[SendArgs]) error {
 	if whatsapp.IsPermanent(sendErr) {
 		// Recusa definitiva da Meta (número sem WhatsApp, template inexistente…): não adianta repetir.
 		w.log.Warn("envio recusado", "message", m.ID, "err", sendErr)
-		if err := w.store.RecordAttempt(context.WithoutCancel(ctx), m.ID, messages.StatusFailed, sendErr.Error(), job.Attempt); err != nil {
+		if err := w.recordFailure(ctx, m.ID, messages.StatusFailed, sendErr.Error(), job.Attempt); err != nil {
 			return errors.Join(sendErr, err)
 		}
 		return river.JobCancel(sendErr)
@@ -390,11 +390,28 @@ func (w *sendWorker) Work(ctx context.Context, job *river.Job[SendArgs]) error {
 		status = messages.StatusFailed
 	}
 	w.log.Warn("envio falhou", "message", m.ID, "attempt", job.Attempt, "max", job.MaxAttempts, "err", sendErr)
-	// Grava o erro mesmo se o ctx do job venceu.
-	recCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-	defer cancel()
-	if err := w.store.RecordAttempt(recCtx, m.ID, status, sendErr.Error(), job.Attempt); err != nil {
+	if err := w.recordFailure(ctx, m.ID, status, sendErr.Error(), job.Attempt); err != nil {
 		return errors.Join(sendErr, err)
 	}
 	return sendErr
+}
+
+// recordFailure grava a falha do envio (e limpa a marca "em envio"), com
+// algumas tentativas e um contexto próprio, como recordSent: se a marca ficasse
+// por uma queda curta do banco, a nova tentativa acharia que o envio pode ter
+// saído e não reenviaria uma mensagem que com certeza não saiu.
+func (w *sendWorker) recordFailure(ctx context.Context, id, status, errText string, attempt int) error {
+	var err error
+	for i := 0; i < persistAttempts; i++ {
+		if i > 0 {
+			time.Sleep(persistBackoff * time.Duration(i))
+		}
+		recCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		err = w.store.RecordAttempt(recCtx, id, status, errText, attempt)
+		cancel()
+		if err == nil {
+			return nil
+		}
+	}
+	return err
 }
