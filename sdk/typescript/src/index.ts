@@ -4,7 +4,8 @@
  */
 
 export type Channel = 'email' | 'whatsapp';
-export type MessageStatus = 'queued' | 'sent' | 'failed' | 'suppressed';
+/** unknown: o envio ficou sem resultado por mais de um dia (pode ter saído; não é reenviado). */
+export type MessageStatus = 'queued' | 'sent' | 'failed' | 'suppressed' | 'unknown';
 
 export interface WhatsAppTemplate {
   /** Nome do template aprovado na Meta. */
@@ -103,7 +104,13 @@ export interface PreferencesInput {
   quiet_hours?: QuietHours | null;
 }
 
-export type WebhookEventName = 'message.sent' | 'message.failed' | 'message.suppressed' | 'message.delivered' | 'message.read';
+export type WebhookEventName =
+  | 'message.sent'
+  | 'message.failed'
+  | 'message.suppressed'
+  | 'message.delivered'
+  | 'message.read'
+  | 'message.unknown';
 
 export interface Webhook {
   id: string;
