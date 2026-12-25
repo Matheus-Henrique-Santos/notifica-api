@@ -197,7 +197,7 @@ func priorityFor(backlog, step int) int {
 // não volta: pode já ter saído, e reenviar duplicaria. Depois de MaxRequeue
 // voltas a mensagem vira failed.
 func (q *Queue) Sweep(ctx context.Context) (store.SweepResult, error) {
-	res, err := q.store.SweepQueued(ctx, q.minAge, sweepBatch, MaxRequeue, q.insertJob)
+	res, err := q.store.SweepQueued(ctx, q.minAge, store.UnknownAfter, sweepBatch, MaxRequeue, q.insertJob)
 	if err != nil {
 		return res, err
 	}
@@ -207,6 +207,10 @@ func (q *Queue) Sweep(ctx context.Context) (store.SweepResult, error) {
 	if len(res.Uncertain) > 0 {
 		q.log.Error("varredura: mensagens que podem ter saído sem registro; confira no provedor antes de reenviar",
 			"quantidade", len(res.Uncertain), "mensagens", res.Uncertain)
+	}
+	if len(res.Unknown) > 0 {
+		q.log.Error("varredura: mensagens sem resultado há mais de um dia viraram unknown (sem reenvio); confira no provedor",
+			"quantidade", len(res.Unknown), "mensagens", res.Unknown)
 	}
 	return res, nil
 }
@@ -343,8 +347,7 @@ func (w *sendWorker) Work(ctx context.Context, job *river.Job[SendArgs]) error {
 	}
 	// Continua o rastreio do pedido que criou a mensagem (mensagem antiga, sem
 	// traceparent gravado, ganha um rastreio novo): os logs abaixo levam o trace_id.
-	parent, _ := tracing.Parse(m.Traceparent)
-	ctx = tracing.With(ctx, parent.Child())
+	ctx = tracing.With(ctx, tracing.Restore(m.Traceparent, m.Tracestate).Child())
 	if m.RecipientID != "" {
 		dest, err := w.store.Recipient(ctx, m.ClientID, m.RecipientID)
 		switch {

@@ -120,12 +120,23 @@ func TestFila(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if c.QueueWorkers != 10 || c.QueueClientMaxRunning != 0 || c.QueueSweepInterval.String() != "5m0s" {
+	if c.QueueWorkers != 10 || c.QueueClientMaxRunning != 5 || c.QueueSweepInterval.String() != "5m0s" {
 		t.Fatalf("padrões da fila: %+v", c)
 	}
 	base["QUEUE_WORKERS"], base["QUEUE_CLIENT_MAX_RUNNING"], base["QUEUE_SWEEP_INTERVAL"] = "20", "3", "30s"
 	if c, err = Load(env(base)); err != nil || c.QueueWorkers != 20 || c.QueueClientMaxRunning != 3 || c.QueueSweepInterval.String() != "30s" {
 		t.Fatalf("fila configurada: %+v %v", c, err)
+	}
+	// 0 explícito desliga o teto por cliente (não é "use o padrão").
+	base["QUEUE_CLIENT_MAX_RUNNING"] = "0"
+	if c, err = Load(env(base)); err != nil || c.QueueClientMaxRunning != 0 {
+		t.Fatalf("QUEUE_CLIENT_MAX_RUNNING=0: %+v %v", c, err)
+	}
+	// Sem a variável, um único worker ainda tem teto 1.
+	delete(base, "QUEUE_CLIENT_MAX_RUNNING")
+	base["QUEUE_WORKERS"] = "1"
+	if c, err = Load(env(base)); err != nil || c.QueueClientMaxRunning != 1 {
+		t.Fatalf("padrão com 1 worker: %+v %v", c, err)
 	}
 }
 

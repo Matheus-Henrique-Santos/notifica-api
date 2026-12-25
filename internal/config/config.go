@@ -46,8 +46,8 @@ type Config struct {
 	// próprio PC). Padrão true fora de production; recusado em production (SSRF).
 	WebhookAllowPrivate bool
 
-	// Fila: envios simultâneos, teto por cliente (0 = metade dos workers) e
-	// intervalo da varredura de mensagens presas.
+	// Fila: envios simultâneos, teto por cliente (sem a variável = metade dos
+	// workers; 0 = sem teto) e intervalo da varredura de mensagens presas.
 	QueueWorkers          int
 	QueueClientMaxRunning int
 	QueueSweepInterval    time.Duration
@@ -123,7 +123,7 @@ func Load(getenv func(string) string) (Config, error) {
 	if c.QueueWorkers, err = intRange(getenv, "QUEUE_WORKERS", 10, 1, 500); err != nil {
 		return c, err
 	}
-	if c.QueueClientMaxRunning, err = intRange(getenv, "QUEUE_CLIENT_MAX_RUNNING", 0, 0, c.QueueWorkers); err != nil {
+	if c.QueueClientMaxRunning, err = intRange(getenv, "QUEUE_CLIENT_MAX_RUNNING", max(1, c.QueueWorkers/2), 0, c.QueueWorkers); err != nil {
 		return c, err
 	}
 	c.QueueSweepInterval = 5 * time.Minute

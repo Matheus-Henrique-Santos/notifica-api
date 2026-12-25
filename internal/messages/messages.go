@@ -13,6 +13,10 @@ const (
 	StatusFailed = "failed"
 	// StatusSuppressed: o destinatário desligou o canal; nada é enviado.
 	StatusSuppressed = "suppressed"
+	// StatusUnknown: o envio começou e o resultado nunca foi gravado (processo ou
+	// banco caiu depois de chamar o provedor). A mensagem pode ter saído; não é
+	// reenviada para não duplicar. Final: confira no provedor antes de reenviar.
+	StatusUnknown = "unknown"
 )
 
 // Canais de envio.
@@ -47,6 +51,8 @@ type Message struct {
 	// Traceparent é o contexto W3C do pedido que criou a mensagem: o envio feito
 	// pelo worker continua o mesmo rastreio. Não vai para a resposta da API.
 	Traceparent string
+	// Tracestate é o tracestate W3C que veio junto (repassado sem alteração).
+	Tracestate string
 }
 
 // MaxDedupeKey é o tamanho máximo de dedupe_key / Idempotency-Key.

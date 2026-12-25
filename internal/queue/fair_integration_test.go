@@ -176,6 +176,8 @@ func TestVarreduraDeMensagensPresas(t *testing.T) {
 	// Job vivo, mas uma tentativa anterior parou entre o envio e o registro
 	// (processo morto; o River devolve o job): a nova tentativa não reenvia.
 	retomada := enfileirar(t, q, pedidoAviso(c, "retomada@t.test", ""))
+	// "Em envio" há mais de um dia, sem job: o resultado não vem mais → unknown.
+	esquecida := enfileirar(t, q, pedidoAviso(c, "esquecida@t.test", ""))
 
 	exec := func(sql string, args ...any) {
 		t.Helper()
@@ -184,22 +186,27 @@ func TestVarreduraDeMensagensPresas(t *testing.T) {
 		}
 	}
 	jobDe := `args @> jsonb_build_object('message_id', $1::text)`
-	for _, id := range []string{descartada.ID, duvida.ID, cansada.ID} {
+	for _, id := range []string{descartada.ID, duvida.ID, cansada.ID, esquecida.ID} {
 		exec(`UPDATE river_job SET state = 'discarded', finalized_at = now() WHERE `+jobDe, id)
 	}
 	exec(`DELETE FROM river_job WHERE `+jobDe, apagada.ID)
 	exec(`UPDATE messages SET in_flight_since = now() WHERE id = ANY($1::uuid[])`, []string{duvida.ID, retomada.ID})
 	exec(`UPDATE messages SET requeued = $2 WHERE id = $1`, cansada.ID, MaxRequeue)
+	exec(`UPDATE messages SET in_flight_since = now() - interval '25 hours' WHERE id = $1`, esquecida.ID)
 
 	res, err := q.Sweep(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if res.Requeued != 2 || res.GaveUp != 1 || len(res.Uncertain) != 1 || res.Uncertain[0] != duvida.ID {
+	if res.Requeued != 2 || res.GaveUp != 1 || len(res.Uncertain) != 1 || res.Uncertain[0] != duvida.ID ||
+		len(res.Unknown) != 1 || res.Unknown[0] != esquecida.ID {
 		t.Fatalf("1ª varredura: %+v", res)
 	}
-	// Segunda varredura: as recolocadas já têm job vivo; nada muda.
-	if res, err = q.Sweep(ctx); err != nil || res.Requeued != 0 || res.GaveUp != 0 || len(res.Uncertain) != 1 {
+	if m := esperarStatus(t, s, c.ID, esquecida.ID); m.Status != messages.StatusUnknown || !strings.Contains(m.Error, "confira no provedor") {
+		t.Fatalf("mensagem em envio há mais de um dia: %+v", m)
+	}
+	// Segunda varredura: as recolocadas já têm job vivo e a unknown é final; nada muda.
+	if res, err = q.Sweep(ctx); err != nil || res.Requeued != 0 || res.GaveUp != 0 || len(res.Uncertain) != 1 || len(res.Unknown) != 0 {
 		t.Fatalf("2ª varredura: %+v %v", res, err)
 	}
 	if m := esperarStatus(t, s, c.ID, cansada.ID); m.Status != messages.StatusFailed || !strings.Contains(m.Error, "desistimos") {
@@ -226,7 +233,7 @@ func TestVarreduraDeMensagensPresas(t *testing.T) {
 		time.Sleep(50 * time.Millisecond)
 	}
 	time.Sleep(300 * time.Millisecond)
-	for to, want := range map[string]int{"descartada@t.test": 1, "apagada@t.test": 1, "viva@t.test": 1, "duvida@t.test": 0, "cansada@t.test": 0, "retomada@t.test": 0} {
+	for to, want := range map[string]int{"descartada@t.test": 1, "apagada@t.test": 1, "viva@t.test": 1, "duvida@t.test": 0, "cansada@t.test": 0, "retomada@t.test": 0, "esquecida@t.test": 0} {
 		if got := mail.count(func(m map[string]int) int { return m[to] }); got != want {
 			t.Errorf("%s: %d envios, queria %d", to, got, want)
 		}

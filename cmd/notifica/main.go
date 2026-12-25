@@ -126,7 +126,7 @@ func serve(log *slog.Logger) error {
 		WhatsApp:         wa,
 		WebhookHTTP:      webhooks.NewHTTPClient(cfg.WebhookAllowPrivate, 10*time.Second),
 		Workers:          cfg.QueueWorkers,
-		ClientMaxRunning: cfg.QueueClientMaxRunning,
+		ClientMaxRunning: clientMaxRunning(cfg.QueueClientMaxRunning),
 		SweepInterval:    cfg.QueueSweepInterval,
 		Metrics:          reg,
 	})
@@ -276,4 +276,13 @@ func blockedKeys(cfg config.Config) []string {
 		return []string{config.DevKey}
 	}
 	return nil
+}
+
+// clientMaxRunning traduz QUEUE_CLIENT_MAX_RUNNING (0 = sem teto) para a fila,
+// onde 0 é "use o padrão" e negativo desliga o teto.
+func clientMaxRunning(n int) int {
+	if n == 0 {
+		return -1
+	}
+	return n
 }
