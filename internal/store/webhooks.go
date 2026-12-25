@@ -11,6 +11,7 @@ import (
 	"github.com/jackc/pgx/v5"
 
 	"github.com/Matheus-Henrique-Santos/notifica-api/internal/messages"
+	"github.com/Matheus-Henrique-Santos/notifica-api/internal/tracing"
 	"github.com/Matheus-Henrique-Santos/notifica-api/internal/webhooks"
 	"github.com/Matheus-Henrique-Santos/notifica-api/internal/whatsapp"
 )
@@ -43,12 +44,13 @@ func (s *Store) emit(ctx context.Context, tx pgx.Tx, eventType string, m message
 	if err != nil {
 		return err
 	}
+	trace := eventTrace(ctx, m)
 	rows, err := tx.Query(ctx,
-		`INSERT INTO webhook_deliveries (webhook_id, event_id, event_type, payload)
-		 SELECT id, $2::uuid, $3, $4 FROM webhooks
+		`INSERT INTO webhook_deliveries (webhook_id, event_id, event_type, payload, traceparent, tracestate)
+		 SELECT id, $2::uuid, $3, $4, NULLIF($5, ''), NULLIF($6, '') FROM webhooks
 		 WHERE client_id = $1 AND active AND $3 = ANY (events)
 		 RETURNING id::text`,
-		m.ClientID, eventID, eventType, payload)
+		m.ClientID, eventID, eventType, payload, trace.String(), trace.State)
 	if err != nil {
 		return fmt.Errorf("store: gravar evento %s: %w", eventType, err)
 	}
@@ -60,6 +62,23 @@ func (s *Store) emit(ctx context.Context, tx pgx.Tx, eventType string, m message
 		return nil
 	}
 	return s.deliveries(ctx, tx, ids)
+}
+
+// eventTrace escolhe o rastreio do evento: o da mensagem, para o webhook de
+// status ficar no mesmo rastreio do pedido que a criou. Se o trecho atual já é
+// desse rastreio (o worker que enviou), ele vira o pai, que é mais preciso; se é
+// de outro (o callback da Meta chega com rastreio próprio), vale o da mensagem.
+// Mensagem antiga, sem traceparent gravado, fica com o trecho atual.
+func eventTrace(ctx context.Context, m messages.Message) tracing.SpanContext {
+	cur := tracing.From(ctx)
+	msg := tracing.Restore(m.Traceparent, m.Tracestate)
+	switch {
+	case !msg.Valid():
+		return cur
+	case cur.Valid() && cur.TraceID == msg.TraceID:
+		return cur
+	}
+	return msg
 }
 
 const webhookColumns = `id::text, client_id::text, url, events, created_at`
@@ -153,6 +172,10 @@ type PendingDelivery struct {
 	URL    string
 	Secret string
 	Active bool
+	// Traceparent e Tracestate: rastreio do evento (o da mensagem); a entrega
+	// abre um trecho filho a cada tentativa.
+	Traceparent string
+	Tracestate  string
 }
 
 // WebhookDelivery lê a entrega com a URL e o segredo do webhook (uso do worker).
@@ -161,10 +184,12 @@ func (s *Store) WebhookDelivery(ctx context.Context, id string) (PendingDelivery
 	var payload string
 	err := s.Pool.QueryRow(ctx,
 		`SELECT d.id::text, d.webhook_id::text, d.event_id::text, d.event_type, d.payload::text, d.status, d.attempts,
-		        d.last_status_code, d.last_error, d.created_at, d.delivered_at, w.url, w.secret, w.active
+		        d.last_status_code, d.last_error, d.created_at, d.delivered_at, w.url, w.secret, w.active,
+		        COALESCE(d.traceparent, ''), COALESCE(d.tracestate, '')
 		 FROM webhook_deliveries d JOIN webhooks w ON w.id = d.webhook_id WHERE d.id = $1`, id,
 	).Scan(&p.ID, &p.WebhookID, &p.EventID, &p.EventType, &payload, &p.Status, &p.Attempts,
-		&p.LastStatusCode, &p.LastError, &p.CreatedAt, &p.DeliveredAt, &p.URL, &p.Secret, &p.Active)
+		&p.LastStatusCode, &p.LastError, &p.CreatedAt, &p.DeliveredAt, &p.URL, &p.Secret, &p.Active,
+		&p.Traceparent, &p.Tracestate)
 	p.Payload = []byte(payload)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return PendingDelivery{}, webhooks.ErrNotFound

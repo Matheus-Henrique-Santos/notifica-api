@@ -291,11 +291,11 @@ func (s *server) recoverer(next http.Handler) http.Handler {
 }
 
 // traced abre o trecho desta requisição: continua o rastreio do traceparent
-// recebido (W3C) ou começa um novo, e guarda no contexto para os logs e para a
+// recebido (W3C, com o tracestate que vier junto) ou começa um novo, e guarda no contexto para os logs e para a
 // mensagem criada levar o rastreio até o worker. Cabeçalho inválido é ignorado.
 func traced(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		parent, _ := tracing.Parse(r.Header.Get(tracing.Header))
+		parent, _ := tracing.FromHeaders(r.Header)
 		next.ServeHTTP(w, r.WithContext(tracing.With(r.Context(), parent.Child())))
 	})
 }

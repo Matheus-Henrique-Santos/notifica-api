@@ -274,6 +274,25 @@
               "type": "string",
               "maxLength": 128
             }
+          },
+          {
+            "name": "traceparent",
+            "in": "header",
+            "required": false,
+            "description": "Rastreio W3C: continuado no envio e nos webhooks da mensagem. Inválido = rastreio novo.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "tracestate",
+            "in": "header",
+            "required": false,
+            "description": "Repassado sem alteração junto do traceparent (inválido é descartado).",
+            "schema": {
+              "type": "string",
+              "maxLength": 512
+            }
           }
         ],
         "requestBody": {
@@ -1305,6 +1324,25 @@
             "schema": {
               "type": "string"
             }
+          },
+          {
+            "name": "traceparent",
+            "in": "header",
+            "required": false,
+            "description": "Rastreio W3C do pedido que criou a mensagem, com um trecho novo por tentativa de entrega.",
+            "schema": {
+              "type": "string",
+              "example": "00-0af7651916cd43dd8448eb211c80319c-5f2b2c1a9e3d4b6f-01"
+            }
+          },
+          {
+            "name": "tracestate",
+            "in": "header",
+            "required": false,
+            "description": "tracestate W3C recebido no pedido, repassado sem alteração.",
+            "schema": {
+              "type": "string"
+            }
           }
         ],
         "requestBody": {
@@ -1593,7 +1631,8 @@
               "queued",
               "sent",
               "failed",
-              "suppressed"
+              "suppressed",
+              "unknown"
             ]
           },
           "error": {
@@ -1841,7 +1880,8 @@
           "message.failed",
           "message.suppressed",
           "message.delivered",
-          "message.read"
+          "message.read",
+          "message.unknown"
         ]
       },
       "WebhookInput": {

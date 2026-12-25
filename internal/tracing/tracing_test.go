@@ -5,6 +5,9 @@ import (
 	"context"
 	"encoding/json"
 	"log/slog"
+	"net/http"
+	"strconv"
+	"strings"
 	"testing"
 )
 
@@ -79,5 +82,83 @@ func TestLogHandlerAddsIDs(t *testing.T) {
 	}
 	if _, has := b["trace_id"]; has {
 		t.Fatalf("linha sem contexto ganhou trace_id: %v", b)
+	}
+}
+
+func TestParseState(t *testing.T) {
+	validos := map[string]string{
+		"congo=t61rcWkgMzE":                           "congo=t61rcWkgMzE",
+		" rojo=00f067aa0ba902b7 ,, congo=t61rcWkg ":   "rojo=00f067aa0ba902b7,congo=t61rcWkg",
+		"fornecedor@sys=valor com espaco,a/b*c_d-e=1": "fornecedor@sys=valor com espaco,a/b*c_d-e=1",
+		"1abc@dt=x": "1abc@dt=x", // tenant pode começar com dígito
+		"":          "",
+	}
+	for in, want := range validos {
+		if got, ok := ParseState(in); !ok || got != want {
+			t.Errorf("ParseState(%q) = %q, %v; queria %q", in, got, ok, want)
+		}
+	}
+	invalidos := []string{
+		"semigual",
+		"Maiuscula=1",
+		"1abc=x",            // simple-key começa com letra
+		"a=1,a=2",           // chave repetida
+		"a=",                // valor vazio
+		"a=fim com espaço ", // espaço no fim do valor
+		"a=b=c",
+		"a=\x01",
+		"a@=1",
+		"=x", // chave vazia (não pode derrubar o pedido)
+		"a=1,=x",
+		"@sys=1",
+		"a@" + strings.Repeat("b", 15) + "=1",
+		strings.Repeat("a", 257) + "=1",
+		"a=" + strings.Repeat("v", 257),
+	}
+	for _, in := range invalidos {
+		if got, ok := ParseState(in); ok {
+			t.Errorf("ParseState(%q) aceitou: %q", in, got)
+		}
+	}
+	// 33 itens ou mais de 512 caracteres: descartado inteiro.
+	var muitos []string
+	for i := range 33 {
+		muitos = append(muitos, "k"+strconv.Itoa(i)+"=v")
+	}
+	if _, ok := ParseState(strings.Join(muitos, ",")); ok {
+		t.Error("33 itens aceitos")
+	}
+	if _, ok := ParseState("a=" + strings.Repeat("v", 256) + ",b=" + strings.Repeat("v", 256)); ok {
+		t.Error("mais de 512 caracteres aceitos")
+	}
+}
+
+func TestFromHeadersERestore(t *testing.T) {
+	const tp = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
+	h := http.Header{}
+	h.Set(Header, tp)
+	h.Add(StateHeader, "rojo=1")
+	h.Add(StateHeader, "congo=2") // vários cabeçalhos tracestate valem como uma lista só
+	sc, ok := FromHeaders(h)
+	if !ok || sc.State != "rojo=1,congo=2" {
+		t.Fatalf("FromHeaders: %+v %v", sc, ok)
+	}
+	if child := sc.Child(); child.State != sc.State || child.TraceID != sc.TraceID {
+		t.Fatalf("filho perdeu o tracestate: %+v", child)
+	}
+	h.Set(StateHeader, "Inválido")
+	if sc, _ := FromHeaders(h); sc.State != "" || !sc.Valid() {
+		t.Fatalf("tracestate inválido deveria ser descartado sem perder o traceparent: %+v", sc)
+	}
+	h.Set(Header, "lixo")
+	h.Set(StateHeader, "rojo=1")
+	if sc, ok := FromHeaders(h); ok || sc.State != "" {
+		t.Fatalf("tracestate sem traceparent válido não vale: %+v", sc)
+	}
+	if sc := Restore(tp, "rojo=1"); sc.String() != tp || sc.State != "rojo=1" {
+		t.Fatalf("Restore: %+v", sc)
+	}
+	if sc := Restore("", "rojo=1"); sc.Valid() || sc.State != "" {
+		t.Fatalf("Restore sem traceparent: %+v", sc)
 	}
 }

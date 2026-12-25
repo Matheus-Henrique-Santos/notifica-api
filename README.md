@@ -85,9 +85,9 @@ O e-mail aparece no Mailpit em http://localhost:8095. Mudar o conteúdo do templ
 - Falha no SMTP → nova tentativa com backoff exponencial, até **5 tentativas**; esgotou → `failed` com o último erro. Acompanhe por `GET /v1/messages/{id}` (`attempts`, `error`).
 - `dedupe_key` (até 128 caracteres, única por cliente) — ou o header `Idempotency-Key`, quando o corpo não traz — evita envio duplicado: repetir o pedido devolve `200` com a mensagem original, mesmo com pedidos simultâneos. Vale mesmo que, entre um e outro, o `send_at` tenha passado ou o template tenha mudado; o `send_at` da repetição é ignorado (fica o agendamento original).
 - `send_at` (RFC 3339, no futuro e em até 30 dias) agenda o envio: `"send_at":"2026-12-24T09:00:00-03:00"`.
-- **Fila justa entre clientes:** um sistema que despeja milhares de mensagens não segura os outros. Cada cliente tem um teto de envios simultâneos (`QUEUE_CLIENT_MAX_RUNNING`, padrão metade dos workers), e quem tem mais de 100 mensagens na fila passa a entrar com prioridade menor, então a mensagem avulsa de outro cliente sai logo.
+- **Fila justa entre clientes:** um sistema que despeja milhares de mensagens não segura os outros. Cada cliente tem um teto de envios simultâneos (`QUEUE_CLIENT_MAX_RUNNING`, padrão metade dos workers; `0` desliga), e quem tem mais de 100 mensagens na fila passa a entrar com prioridade menor, então a mensagem avulsa de outro cliente sai logo.
 - **Horário de silêncio e descadastro valem até o último momento:** são conferidos no pedido, de novo na hora do envio e em cada nova tentativa (a janela pode ter mudado, e o backoff pode cair dentro dela); dentro da janela o envio é adiado sem gastar tentativa.
-- **Nenhuma mensagem presa em `queued`:** uma varredura (a cada `QUEUE_SWEEP_INTERVAL`) recoloca na fila a mensagem que perdeu o job sem gravar o resultado, no máximo 3 vezes antes de virar `failed`. A que estava sendo enviada quando o processo ou o banco caiu pode já ter saído: essa não é reenviada (nem pela varredura nem pela nova tentativa), fica `queued` e vai para o log de erro para conferência no provedor.
+- **Nenhuma mensagem presa em `queued`:** uma varredura (a cada `QUEUE_SWEEP_INTERVAL`) recoloca na fila a mensagem que perdeu o job sem gravar o resultado, no máximo 3 vezes antes de virar `failed`. A que estava sendo enviada quando o processo ou o banco caiu pode já ter saído: essa não é reenviada (nem pela varredura nem pela nova tentativa), fica `queued` e vai para o log de erro para conferência no provedor. Se o resultado não aparecer em **um dia**, ela recebe o status final `unknown` (com o horário em que o envio começou no `error`), gera o evento `message.unknown` e vai para o log; continua sem reenvio, porque pode ter chegado.
 
 ```bash
 curl http://localhost:8090/v1/messages -H "$H" -H 'content-type: application/json' -H 'Idempotency-Key: os-42-lembrete' \
@@ -131,7 +131,7 @@ curl localhost:8090/v1/messages -H "$H" -H 'content-type: application/json' \
 
 ### Webhooks de status
 
-O sistema cliente é avisado quando uma mensagem muda de estado: `message.sent`, `message.failed`, `message.suppressed` e, no WhatsApp, `message.delivered` e `message.read`.
+O sistema cliente é avisado quando uma mensagem muda de estado: `message.sent`, `message.failed`, `message.suppressed`, `message.unknown` (envio sem resultado há mais de um dia; pode ter saído) e, no WhatsApp, `message.delivered` e `message.read`. Cada entrega leva o rastreio da mensagem (ver "Rastreio e métricas"). Inscrições feitas antes de `message.unknown` existir não o recebem: cadastre de novo o webhook com o evento na lista.
 
 ```bash
 curl localhost:8090/v1/webhooks -H "$H" -H 'content-type: application/json' \
@@ -165,7 +165,8 @@ A chave aparece uma única vez; guarde-a no `.env` do sistema cliente.
 
 ### Rastreio e métricas
 
-- **Rastreio W3C:** o sistema cliente pode mandar o cabeçalho [`traceparent`](https://www.w3.org/TR/trace-context/) no `POST /v1/messages`. O serviço continua esse rastreio (ou começa um novo, se o cabeçalho faltar ou for inválido), grava-o na mensagem e o worker o continua no envio. Toda linha de log JSON escrita no pedido e no envio leva `trace_id` e `span_id`, então um `grep` pelo `trace_id` do sistema cliente mostra o pedido, cada tentativa e o resultado. O valor não volta na resposta da API.
+- **Rastreio W3C:** o sistema cliente pode mandar o cabeçalho [`traceparent`](https://www.w3.org/TR/trace-context/) no `POST /v1/messages`. O serviço continua esse rastreio (ou começa um novo, se o cabeçalho faltar ou for inválido), grava-o na mensagem e o worker o continua no envio. Toda linha de log JSON escrita no pedido e no envio leva `trace_id` e `span_id`, então um `grep` pelo `trace_id` do sistema cliente mostra o pedido, cada tentativa e o resultado. O valor não volta na resposta da API. O `tracestate` que vier junto (válido pela especificação; senão é descartado) é repassado sem alteração.
+- **Webhooks no mesmo rastreio:** toda entrega de evento (enviada, falhou, unknown e as confirmações da Meta, que chegam com rastreio próprio) continua o rastreio do pedido que criou a mensagem: o receptor recebe `traceparent` (um trecho novo por tentativa) e `tracestate`, e as linhas "webhook entregue"/"webhook falhou" do log levam o mesmo `trace_id`, sem a URL do receptor.
 - **Métricas Prometheus:** com `METRICS_ADDR` (no compose, `:9464`, sem porta publicada) o serviço expõe `GET /metrics` num listener separado, para ficar só na rede interna: `notifica_send_attempts_total{channel,result}` (`sent`, `retry`, `failed`, `suppressed`, `uncertain`), `notifica_send_duration_seconds{channel}` (histograma do tempo do provedor) e `notifica_queue_jobs{kind,state}` (jobs pendentes; `notifica_queue_scrape_ok` diz se o banco respondeu). Nenhum rótulo leva cliente, destinatário ou id de mensagem.
 - Exportar spans para um coletor OpenTelemetry ainda não existe: o rastreio hoje vive nos logs.
 
@@ -279,7 +280,7 @@ A pasta `validacao/<data>/` (fora do Git) guarda `relatorio.md`, `resultado.json
 | `WHATSAPP_VERIFY_TOKEN` | vazio (valor dev fora de production) | token do desafio `hub.verify_token` ao cadastrar o callback |
 | `WEBHOOK_ALLOW_PRIVATE` | `true` fora de production | aceita webhooks em `http://` e rede local; recusado em production |
 | `QUEUE_WORKERS` | `10` | envios simultâneos por instância |
-| `QUEUE_CLIENT_MAX_RUNNING` | metade de `QUEUE_WORKERS` | teto de envios simultâneos de um mesmo cliente (no máximo `QUEUE_WORKERS`) |
+| `QUEUE_CLIENT_MAX_RUNNING` | metade de `QUEUE_WORKERS` | teto de envios simultâneos de um mesmo cliente (no máximo `QUEUE_WORKERS`; `0` = sem teto) |
 | `QUEUE_SWEEP_INTERVAL` | `5m` | intervalo da varredura de mensagens presas (10s a 24h) |
 | `METRICS_ADDR` | vazio (desligado; `:9464` no compose) | endereço do `GET /metrics` (Prometheus), num listener separado do da API; não pode usar a porta da API |
 | `WHATSAPP_GRAPH_VERSION` / `WHATSAPP_GRAPH_URL` | `v23.0` / `https://graph.facebook.com` | versão e endereço da Graph API |

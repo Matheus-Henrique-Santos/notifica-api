@@ -21,6 +21,8 @@ import (
 
 type recebido struct {
 	sig, tipo, entrega string
+	traceparent        string
+	tracestate         string
 	corpo              []byte
 	evento             webhooks.Event
 }
@@ -46,6 +48,7 @@ func (r *receptor) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 	r.por[req.URL.Path] = append(r.por[req.URL.Path], recebido{
 		sig: req.Header.Get(webhooks.SignatureHeader), tipo: req.Header.Get(webhooks.EventHeader),
 		entrega: req.Header.Get(webhooks.DeliveryHeader), corpo: corpo, evento: ev,
+		traceparent: req.Header.Get("traceparent"), tracestate: req.Header.Get("tracestate"),
 	})
 	w.WriteHeader(http.StatusNoContent)
 }

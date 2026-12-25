@@ -9,17 +9,25 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"log/slog"
+	"net/http"
 	"strings"
 )
 
 // Header é o nome do cabeçalho W3C de entrada.
 const Header = "traceparent"
 
+// StateHeader é o cabeçalho W3C com os dados de cada fornecedor de rastreio
+// (tracestate). Não é interpretado aqui: só segue junto do traceparent.
+const StateHeader = "tracestate"
+
 // SpanContext identifica um trecho (span) dentro de um rastreio.
 type SpanContext struct {
 	TraceID string // 32 dígitos hexadecimais minúsculos
 	SpanID  string // 16 dígitos hexadecimais minúsculos
 	Flags   string // 2 dígitos (01 = amostrado)
+	// State é o tracestate recebido junto (já conferido por ParseState), ou "".
+	// Segue igual nos trechos filhos: quem não é fornecedor de rastreio não o altera.
+	State string
 }
 
 // Valid diz se o contexto tem ids utilizáveis.
@@ -39,7 +47,7 @@ func (sc SpanContext) Child() SpanContext {
 	if !sc.Valid() {
 		return New()
 	}
-	return SpanContext{TraceID: sc.TraceID, SpanID: randomHex(8), Flags: sc.Flags}
+	return SpanContext{TraceID: sc.TraceID, SpanID: randomHex(8), Flags: sc.Flags, State: sc.State}
 }
 
 // New começa um rastreio novo.
@@ -80,6 +88,104 @@ func Parse(v string) (sc SpanContext, ok bool) {
 		flags = "00"
 	}
 	return SpanContext{TraceID: trace, SpanID: span, Flags: flags}, true
+}
+
+// Limites do tracestate (W3C Trace Context, seção 3.3).
+const (
+	maxStateLen     = 512
+	maxStateMembers = 32
+)
+
+// ParseState confere um tracestate (vários cabeçalhos já juntos por vírgula) e
+// devolve a lista normalizada, sem espaços em volta e sem itens vazios. Valor
+// fora do formato, com chave repetida, com mais de 32 itens ou maior que 512
+// caracteres volta com ok=false e deve ser descartado inteiro: a especificação
+// permite descartar, e repassar parte dele mudaria o significado para o fornecedor.
+func ParseState(v string) (string, bool) {
+	var out []string
+	seen := map[string]bool{}
+	for member := range strings.SplitSeq(v, ",") {
+		member = strings.Trim(member, " \t")
+		if member == "" {
+			continue
+		}
+		key, value, ok := strings.Cut(member, "=")
+		if !ok || !validStateKey(key) || !validStateValue(value) || seen[key] {
+			return "", false
+		}
+		seen[key] = true
+		out = append(out, member)
+	}
+	s := strings.Join(out, ",")
+	if len(out) > maxStateMembers || len(s) > maxStateLen {
+		return "", false
+	}
+	return s, true
+}
+
+// validStateKey: simple-key ("a-z" no início, depois a-z 0-9 _ - * /, até 256)
+// ou multi-tenant-key (tenant@system, com tenant até 241 e system até 14).
+func validStateKey(k string) bool {
+	if k == "" {
+		return false
+	}
+	tenant, system, multi := strings.Cut(k, "@")
+	if !multi {
+		return len(k) <= 256 && k[0] >= 'a' && k[0] <= 'z' && keyChars(k[1:])
+	}
+	return len(tenant) >= 1 && len(tenant) <= 241 && isLowerDigit(tenant[0]) && keyChars(tenant[1:]) &&
+		len(system) >= 1 && len(system) <= 14 && system[0] >= 'a' && system[0] <= 'z' && keyChars(system[1:])
+}
+
+func isLowerDigit(c byte) bool { return (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') }
+
+func keyChars(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if c := s[i]; !isLowerDigit(c) && c != '_' && c != '-' && c != '*' && c != '/' {
+			return false
+		}
+	}
+	return true
+}
+
+// validStateValue: 1 a 256 caracteres ASCII visíveis ou espaço, sem "," nem "=",
+// e sem espaço no fim.
+func validStateValue(v string) bool {
+	if len(v) == 0 || len(v) > 256 || v[len(v)-1] == ' ' {
+		return false
+	}
+	for i := 0; i < len(v); i++ {
+		if c := v[i]; c < 0x20 || c > 0x7e || c == ',' || c == '=' {
+			return false
+		}
+	}
+	return true
+}
+
+// FromHeaders lê traceparent e tracestate de uma requisição ou resposta. O
+// tracestate só vale junto de um traceparent válido; inválido é descartado.
+func FromHeaders(h http.Header) (SpanContext, bool) {
+	sc, ok := Parse(h.Get(Header))
+	if !ok {
+		return SpanContext{}, false
+	}
+	if st, ok := ParseState(strings.Join(h.Values(StateHeader), ",")); ok {
+		sc.State = st
+	}
+	return sc, true
+}
+
+// Restore remonta o trecho gravado (traceparent e tracestate em colunas).
+// Valores inválidos voltam vazios: o chamador começa um rastreio novo.
+func Restore(traceparent, tracestate string) SpanContext {
+	sc, ok := Parse(traceparent)
+	if !ok {
+		return SpanContext{}
+	}
+	if st, ok := ParseState(tracestate); ok {
+		sc.State = st
+	}
+	return sc
 }
 
 func isHex(s string) bool {

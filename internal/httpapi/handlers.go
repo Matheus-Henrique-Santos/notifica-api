@@ -332,7 +332,8 @@ func (s *server) postMessage(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
-	msg.Traceparent = tracing.From(r.Context()).String()
+	sc := tracing.From(r.Context())
+	msg.Traceparent, msg.Tracestate = sc.String(), sc.State
 	m, created, err := s.queue.Enqueue(r.Context(), msg)
 	if err != nil {
 		s.internal(w, "enfileirar mensagem", err)

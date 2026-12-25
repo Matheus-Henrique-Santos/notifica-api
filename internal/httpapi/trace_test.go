@@ -64,3 +64,29 @@ func TestTraceparentDoPedidoVaiParaAMensagemEOLog(t *testing.T) {
 		}
 	}
 }
+
+// O tracestate válido segue com a mensagem sem alteração; inválido (inclusive
+// com chave vazia) é descartado sem derrubar o pedido, e sem traceparent válido não vale.
+func TestTracestateDoPedido(t *testing.T) {
+	a := novoAmbiente(t)
+	a.req("PUT", "/v1/templates/lembrete", chaveTorque, corpoTemplate)
+	const pai = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
+	corpo := `{"channel":"email","to":"ana@exemplo.com","template":"lembrete","data":{"placa":"ABC1D23","nome":"Ana"}}`
+	for _, c := range []struct{ traceparent, tracestate, gravado string }{
+		{pai, "rojo=00f067aa0ba902b7, congo=t61rcWkgMzE", "rojo=00f067aa0ba902b7,congo=t61rcWkgMzE"},
+		{pai, "=x", ""},
+		{pai, "a=1,=x", ""},
+		{pai, "Maiuscula=1", ""},
+		{"", "rojo=1", ""},
+	} {
+		rec := a.req("POST", "/v1/messages", chaveTorque, corpo, "traceparent", c.traceparent, "tracestate", c.tracestate)
+		if rec.Code != 202 {
+			t.Fatalf("tracestate %q: %d %s", c.tracestate, rec.Code, rec.Body)
+		}
+		var mr messageResponse
+		_ = json.Unmarshal(rec.Body.Bytes(), &mr)
+		if got := a.st.messages[mr.ID].Tracestate; got != c.gravado {
+			t.Errorf("tracestate %q (traceparent %q): gravado %q, queria %q", c.tracestate, c.traceparent, got, c.gravado)
+		}
+	}
+}

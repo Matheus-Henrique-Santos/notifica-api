@@ -29,10 +29,12 @@ const (
 	EventSuppressed = "message.suppressed"
 	EventDelivered  = "message.delivered" // confirmação do provedor (WhatsApp)
 	EventRead       = "message.read"      // confirmação de leitura (WhatsApp)
+	// EventUnknown: o envio ficou sem resultado por mais de um dia e virou unknown.
+	EventUnknown = "message.unknown"
 )
 
 // Events lista os eventos aceitos na inscrição.
-var Events = []string{EventSent, EventFailed, EventSuppressed, EventDelivered, EventRead}
+var Events = []string{EventSent, EventFailed, EventSuppressed, EventDelivered, EventRead, EventUnknown}
 
 // Cabeçalhos enviados em cada entrega.
 const (

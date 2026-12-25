@@ -96,7 +96,7 @@ class NotificaClient
     /**
      * O segredo (whsec_…) só vem nesta resposta: guarde-o em NOTIFICA_API_WEBHOOK_SECRET.
      *
-     * @param  list<string>  $events  message.sent, message.failed, message.suppressed, message.delivered, message.read
+     * @param  list<string>  $events  message.sent, message.failed, message.suppressed, message.delivered, message.read, message.unknown
      */
     public function createWebhook(string $url, array $events): array
     {

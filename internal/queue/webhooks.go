@@ -8,12 +8,14 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"net/url"
 	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/riverqueue/river"
 
 	"github.com/Matheus-Henrique-Santos/notifica-api/internal/store"
+	"github.com/Matheus-Henrique-Santos/notifica-api/internal/tracing"
 	"github.com/Matheus-Henrique-Santos/notifica-api/internal/webhooks"
 )
 
@@ -60,6 +62,9 @@ func (w *webhookWorker) Work(ctx context.Context, job *river.Job[WebhookArgs]) e
 	if d.Status != webhooks.DeliveryPending {
 		return nil // já concluída (job repetido)
 	}
+	// Cada tentativa é um trecho filho do rastreio da mensagem: o receptor recebe
+	// o traceparent (e o tracestate) e os logs abaixo levam o mesmo trace_id.
+	ctx = tracing.With(ctx, tracing.Restore(d.Traceparent, d.Tracestate).Child())
 	record := func(status string, code int, msg string) error {
 		recCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 		defer cancel()
@@ -75,17 +80,23 @@ func (w *webhookWorker) Work(ctx context.Context, job *river.Job[WebhookArgs]) e
 
 	code, sendErr := w.post(ctx, d)
 	if sendErr == nil {
+		w.log.InfoContext(ctx, "webhook entregue", "delivery", d.ID, "webhook", d.WebhookID, "event", d.EventType,
+			"attempt", job.Attempt, "status_code", code)
 		return record(webhooks.DeliveryDelivered, code, "")
 	}
 	status := webhooks.DeliveryPending
 	if job.Attempt >= job.MaxAttempts {
 		status = webhooks.DeliveryFailed
 	}
-	w.log.Warn("webhook falhou", "delivery", d.ID, "webhook", d.WebhookID, "attempt", job.Attempt, "err", sendErr)
+	// O erro completo (com a URL) fica só na entrega, que o dono do webhook lê;
+	// o River registra o erro devolvido no log do serviço, então ele vai sem a URL.
+	logErr := withoutURL(sendErr)
+	w.log.WarnContext(ctx, "webhook falhou", "delivery", d.ID, "webhook", d.WebhookID, "event", d.EventType,
+		"attempt", job.Attempt, "err", logErr)
 	if err := record(status, code, sendErr.Error()); err != nil {
-		return errors.Join(sendErr, err)
+		return errors.Join(logErr, err)
 	}
-	return sendErr
+	return logErr
 }
 
 // post envia o evento assinado; qualquer 2xx confirma a entrega.
@@ -99,6 +110,12 @@ func (w *webhookWorker) post(ctx context.Context, d store.PendingDelivery) (int,
 	req.Header.Set(webhooks.SignatureHeader, webhooks.Sign(d.Secret, time.Now(), d.Payload))
 	req.Header.Set(webhooks.EventHeader, d.EventType)
 	req.Header.Set(webhooks.DeliveryHeader, d.ID)
+	if sc := tracing.From(ctx); sc.Valid() {
+		req.Header.Set(tracing.Header, sc.String())
+		if sc.State != "" {
+			req.Header.Set(tracing.StateHeader, sc.State)
+		}
+	}
 	resp, err := w.http.Do(req)
 	if err != nil {
 		return 0, err
@@ -109,4 +126,14 @@ func (w *webhookWorker) post(ctx context.Context, d store.PendingDelivery) (int,
 		return resp.StatusCode, fmt.Errorf("receptor respondeu %d", resp.StatusCode)
 	}
 	return resp.StatusCode, nil
+}
+
+// withoutURL tira a URL do erro do cliente HTTP para o log: ela é do cliente e
+// pode levar token no caminho ou na query (o erro completo fica só na entrega,
+// que é dele). O erro de rede de dentro pode citar host:porta, que não é segredo.
+func withoutURL(err error) error {
+	if ue, ok := errors.AsType[*url.Error](err); ok {
+		return fmt.Errorf("%s: %w", ue.Op, ue.Err)
+	}
+	return err
 }

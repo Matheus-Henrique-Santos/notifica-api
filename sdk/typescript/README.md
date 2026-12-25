@@ -58,7 +58,7 @@ const { secret } = await notifica.createWebhook('https://seu-sistema/webhooks/no
 app.post('/webhooks/notifica', express.raw({ type: 'application/json' }), async (req, res) => {
   try {
     const evento = await verifyWebhook(req.body.toString('utf8'), req.header('notifica-signature'), process.env.NOTIFICA_WEBHOOK_SECRET!);
-    // evento.type: message.sent | message.failed | message.suppressed | message.delivered | message.read
+    // evento.type: message.sent | message.failed | message.suppressed | message.delivered | message.read | message.unknown
     // As entregas podem repetir: deduplique por evento.id.
     res.sendStatus(204);
   } catch (e) {

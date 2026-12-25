@@ -105,12 +105,14 @@ func templateDest(t *templates.Template, r *waRow) []any {
 
 const messageColumns = `id::text, client_id::text, channel, recipient, template_name, template_version, data,
 	status, error, coalesce(dedupe_key, ''), send_at, attempts, coalesce(recipient_external_id, ''),
-	coalesce(provider_message_id, ''), created_at, sent_at, delivered_at, read_at`
+	coalesce(provider_message_id, ''), created_at, sent_at, delivered_at, read_at,
+	coalesce(traceparent, ''), coalesce(tracestate, '')`
 
 func scanMessage(row pgx.Row) (messages.Message, error) {
 	var m messages.Message
 	err := row.Scan(&m.ID, &m.ClientID, &m.Channel, &m.Recipient, &m.Template, &m.TemplateVersion,
-		&m.Data, &m.Status, &m.Error, &m.DedupeKey, &m.SendAt, &m.Attempts, &m.RecipientID, &m.ProviderID, &m.CreatedAt, &m.SentAt, &m.DeliveredAt, &m.ReadAt)
+		&m.Data, &m.Status, &m.Error, &m.DedupeKey, &m.SendAt, &m.Attempts, &m.RecipientID, &m.ProviderID, &m.CreatedAt, &m.SentAt, &m.DeliveredAt, &m.ReadAt,
+		&m.Traceparent, &m.Tracestate)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return messages.Message{}, messages.ErrNotFound
 	}
@@ -138,12 +140,12 @@ func (s *Store) InsertMessage(ctx context.Context, m messages.Message, enqueue E
 		var err error
 		out, err = scanMessage(tx.QueryRow(ctx,
 			`INSERT INTO messages (client_id, channel, recipient, template_name, template_version, data, status,
-			                       dedupe_key, send_at, recipient_external_id, traceparent)
-			 VALUES ($1, $2, $3, $4, $5, $6, $7, NULLIF($8, ''), $9, NULLIF($10, ''), NULLIF($11, ''))
+			                       dedupe_key, send_at, recipient_external_id, traceparent, tracestate)
+			 VALUES ($1, $2, $3, $4, $5, $6, $7, NULLIF($8, ''), $9, NULLIF($10, ''), NULLIF($11, ''), NULLIF($12, ''))
 			 ON CONFLICT (client_id, dedupe_key) WHERE dedupe_key IS NOT NULL DO NOTHING
 			 RETURNING `+messageColumns,
 			m.ClientID, m.Channel, m.Recipient, m.Template, m.TemplateVersion, m.Data, m.Status,
-			m.DedupeKey, m.SendAt, m.RecipientID, m.Traceparent,
+			m.DedupeKey, m.SendAt, m.RecipientID, m.Traceparent, m.Tracestate,
 		))
 		if errors.Is(err, messages.ErrNotFound) {
 			out, err = scanMessage(tx.QueryRow(ctx,
@@ -175,12 +177,12 @@ func (s *Store) Delivery(ctx context.Context, id string) (messages.Message, temp
 	var row waRow
 	err := s.Pool.QueryRow(ctx,
 		`SELECT m.id::text, m.client_id::text, m.channel, m.recipient, COALESCE(m.recipient_external_id, ''), m.data, m.status,
-		        COALESCE(m.traceparent, ''), t.name, t.version, t.subject, t.body_text, t.body_html, t.wa_name, t.wa_language, t.wa_params
+		        COALESCE(m.traceparent, ''), COALESCE(m.tracestate, ''), t.name, t.version, t.subject, t.body_text, t.body_html, t.wa_name, t.wa_language, t.wa_params
 		 FROM messages m JOIN templates t
 		   ON t.client_id = m.client_id AND t.name = m.template_name AND t.version = m.template_version
 		 WHERE m.id = $1`, id,
 	).Scan(&m.ID, &m.ClientID, &m.Channel, &m.Recipient, &m.RecipientID, &m.Data, &m.Status,
-		&m.Traceparent, &t.Name, &t.Version, &t.Subject, &t.Text, &t.HTML, &row.name, &row.language, &row.params)
+		&m.Traceparent, &m.Tracestate, &t.Name, &t.Version, &t.Subject, &t.Text, &t.HTML, &row.name, &row.language, &row.params)
 	row.apply(&t)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return messages.Message{}, templates.Template{}, messages.ErrNotFound
@@ -331,14 +333,23 @@ type SweepResult struct {
 	Requeued  int      // voltaram para a fila com job novo
 	GaveUp    int      // passaram do teto de reenfileiramentos e viraram failed
 	Uncertain []string // marcadas "em envio" sem job: podem ter saído, ficam para conciliação manual
+	Unknown   []string // "em envio" havia mais que UnknownAfter: viraram unknown (final, sem reenvio)
 }
+
+// UnknownAfter é quanto uma mensagem fica "em envio" sem resultado antes de a
+// varredura desistir de esperar e gravar o status final unknown.
+const UnknownAfter = 24 * time.Hour
 
 // SweepQueued procura mensagens queued, paradas há mais de minAge, sem nenhum
 // job vivo no River (o job foi descartado, cancelado ou apagado sem o status
 // final ter sido gravado) e chama enqueue para cada uma na mesma transação.
 // Uma varredura por vez (trava consultiva) e FOR UPDATE SKIP LOCKED: duas
 // réplicas nunca criam dois jobs para a mesma mensagem.
-func (s *Store) SweepQueued(ctx context.Context, minAge time.Duration, limit, maxRequeue int, enqueue EnqueueFunc) (SweepResult, error) {
+//
+// Mensagem "em envio" sem job há mais de unknownAfter vira unknown: o resultado
+// não vai mais aparecer sozinho, e deixá-la queued para sempre esconderia o
+// problema do cliente. Não reenvia (pode ter saído) e gera message.unknown.
+func (s *Store) SweepQueued(ctx context.Context, minAge, unknownAfter time.Duration, limit, maxRequeue int, enqueue EnqueueFunc) (SweepResult, error) {
 	var res SweepResult
 	err := pgx.BeginFunc(ctx, s.Pool, func(tx pgx.Tx) error {
 		var ok bool
@@ -346,31 +357,36 @@ func (s *Store) SweepQueued(ctx context.Context, minAge time.Duration, limit, ma
 			return err
 		}
 		rows, err := tx.Query(ctx,
-			`SELECT m.id::text, m.in_flight_since IS NOT NULL, m.requeued FROM messages m
+			`SELECT m.id::text, m.in_flight_since IS NOT NULL,
+			        m.in_flight_since < now() - make_interval(secs => $3), m.requeued FROM messages m
 			  WHERE m.status = 'queued' AND m.updated_at < now() - make_interval(secs => $1)
 			    AND (m.send_at IS NULL OR m.send_at <= now())
-			    AND (m.in_flight_since IS NULL OR m.in_flight_since > now() - interval '1 day')
 			    AND NOT EXISTS (
 			        SELECT 1 FROM river_job j
 			         WHERE j.kind = 'send_message' AND j.args @> jsonb_build_object('message_id', m.id::text)
 			           AND j.state IN ('available', 'pending', 'retryable', 'running', 'scheduled'))
-			  ORDER BY m.in_flight_since IS NOT NULL, m.updated_at LIMIT $2
-			  FOR UPDATE OF m SKIP LOCKED`, minAge.Seconds(), limit)
+			  ORDER BY m.in_flight_since IS NOT NULL,
+			           m.in_flight_since < now() - make_interval(secs => $3) DESC NULLS LAST, m.updated_at
+			  LIMIT $2
+			  FOR UPDATE OF m SKIP LOCKED`, minAge.Seconds(), limit, unknownAfter.Seconds())
 		if err != nil {
 			return err
 		}
 		type cand struct {
 			id       string
 			inFlight bool
+			stale    bool // em envio há mais que unknownAfter
 			requeued int
 		}
 		var cands []cand
 		for rows.Next() {
 			var c cand
-			if err := rows.Scan(&c.id, &c.inFlight, &c.requeued); err != nil {
+			var stale *bool
+			if err := rows.Scan(&c.id, &c.inFlight, &stale, &c.requeued); err != nil {
 				rows.Close()
 				return err
 			}
+			c.stale = stale != nil && *stale
 			cands = append(cands, c)
 		}
 		rows.Close()
@@ -379,6 +395,19 @@ func (s *Store) SweepQueued(ctx context.Context, minAge time.Duration, limit, ma
 		}
 		for _, c := range cands {
 			switch {
+			case c.inFlight && c.stale:
+				m, err := scanMessage(tx.QueryRow(ctx,
+					`UPDATE messages SET status = 'unknown', updated_at = now(),
+					        error = 'o envio começou em ' || to_char(in_flight_since AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"')
+					                || ' e o resultado não foi gravado; pode ter saído: confira no provedor antes de reenviar'
+					  WHERE id = $1 RETURNING `+messageColumns, c.id))
+				if err != nil {
+					return err
+				}
+				if err := s.emit(ctx, tx, webhooks.EventUnknown, m); err != nil {
+					return err
+				}
+				res.Unknown = append(res.Unknown, c.id)
 			case c.inFlight:
 				res.Uncertain = append(res.Uncertain, c.id)
 			case c.requeued >= maxRequeue:

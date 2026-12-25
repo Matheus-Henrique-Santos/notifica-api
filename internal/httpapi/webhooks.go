@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"slices"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/Matheus-Henrique-Santos/notifica-api/internal/store"
@@ -72,7 +73,7 @@ func (s *server) postWebhook(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if len(req.Events) == 0 {
-		writeProblem(w, http.StatusUnprocessableEntity, "invalid_events", "informe ao menos um evento: message.sent, message.failed, message.suppressed, message.delivered, message.read")
+		writeProblem(w, http.StatusUnprocessableEntity, "invalid_events", "informe ao menos um evento: "+strings.Join(webhooks.Events, ", "))
 		return
 	}
 	var events []string
