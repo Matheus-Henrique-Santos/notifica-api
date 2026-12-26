@@ -51,6 +51,8 @@ type Config struct {
 	QueueWorkers          int
 	QueueClientMaxRunning int
 	QueueSweepInterval    time.Duration
+	// QueueAging: prazo para mensagem de prioridade menor passar a normal (0 = desligado).
+	QueueAging time.Duration
 
 	// MetricsAddr liga GET /metrics (Prometheus) num listener próprio, para ficar
 	// só na rede interna (ex.: ":9464", sem publicar a porta). Vazio = desligado.
@@ -133,6 +135,14 @@ func Load(getenv func(string) string) (Config, error) {
 			return c, fmt.Errorf("config: QUEUE_SWEEP_INTERVAL deve ser uma duração entre 10s e 24h (ex.: 5m), veio %q", v)
 		}
 		c.QueueSweepInterval = d
+	}
+	c.QueueAging = 5 * time.Minute
+	if v := strings.TrimSpace(getenv("QUEUE_AGING")); v != "" {
+		d, err := time.ParseDuration(v)
+		if err != nil || (d != 0 && (d < 10*time.Second || d > 24*time.Hour)) {
+			return c, fmt.Errorf("config: QUEUE_AGING deve ser 0 (desligado) ou uma duração entre 10s e 24h (ex.: 5m), veio %q", v)
+		}
+		c.QueueAging = d
 	}
 	if v := strings.TrimSpace(getenv("METRICS_ADDR")); v != "" {
 		_, port, err := net.SplitHostPort(v)

@@ -3,6 +3,7 @@ package config
 import (
 	"strings"
 	"testing"
+	"time"
 )
 
 func env(m map[string]string) func(string) string {
@@ -132,6 +133,23 @@ func TestFila(t *testing.T) {
 	if c, err = Load(env(base)); err != nil || c.QueueClientMaxRunning != 0 {
 		t.Fatalf("QUEUE_CLIENT_MAX_RUNNING=0: %+v %v", c, err)
 	}
+	// Envelhecimento: 5 min por padrão, 0 desliga, fora da faixa é recusado.
+	if c.QueueAging != 5*time.Minute {
+		t.Fatalf("QUEUE_AGING padrão: %s", c.QueueAging)
+	}
+	for v, want := range map[string]time.Duration{"0": 0, "2m": 2 * time.Minute} {
+		base["QUEUE_AGING"] = v
+		if c, err = Load(env(base)); err != nil || c.QueueAging != want {
+			t.Fatalf("QUEUE_AGING=%s: %s %v", v, c.QueueAging, err)
+		}
+	}
+	for _, v := range []string{"5s", "25h", "cinco"} {
+		base["QUEUE_AGING"] = v
+		if _, err = Load(env(base)); err == nil || !strings.Contains(err.Error(), "QUEUE_AGING") {
+			t.Fatalf("QUEUE_AGING=%s deveria ser recusado: %v", v, err)
+		}
+	}
+	delete(base, "QUEUE_AGING")
 	// Sem a variável, um único worker ainda tem teto 1.
 	delete(base, "QUEUE_CLIENT_MAX_RUNNING")
 	base["QUEUE_WORKERS"] = "1"

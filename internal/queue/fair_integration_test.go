@@ -333,3 +333,185 @@ func TestSilencioNoEnvioENaNovaTentativa(t *testing.T) {
 		}
 	}
 }
+
+// Mensagem de prioridade menor que espera além do prazo passa a valer como
+// normal, mas no máximo AgingPerClient de cada cliente por rodada: quem tem
+// muita coisa parada envelhece aos poucos e não fura a fila dos outros.
+func TestEnvelhecimentoDaPrioridade(t *testing.T) {
+	s := novoBanco(t)
+	ctx := context.Background()
+	a, b, c := preparar(t, s, "Loja"), preparar(t, s, "Torque"), preparar(t, s, "Clínica")
+	var (
+		mu    sync.Mutex
+		ordem []string
+	)
+	mail := newSlowMail(0)
+	mail.antes = func(to string) {
+		mu.Lock()
+		defer mu.Unlock()
+		ordem = append(ordem, to)
+	}
+	q := novaFila(t, s, mail, Options{Workers: 1, ClientMaxRunning: -1, Aging: 5 * time.Minute, AgingPerClient: 2})
+
+	exec := func(sql string, args ...any) {
+		t.Helper()
+		if _, err := s.Pool.Exec(ctx, sql, args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Prioridade e há quanto tempo o envio está pronto, por mensagem.
+	montar := func(cl clients.Client, to string, prioridade int, espera string) {
+		t.Helper()
+		m := enfileirar(t, q, pedidoAviso(cl, to, ""))
+		exec(`UPDATE river_job SET priority = $2, scheduled_at = now() - $3::interval
+		       WHERE args @> jsonb_build_object('message_id', $1::text)`, m.ID, prioridade, espera)
+	}
+	// A despejou muita coisa: 4 paradas há muito tempo com prioridade 3.
+	montar(a, "a1@a.test", 3, "40 minutes")
+	montar(a, "a2@a.test", 3, "30 minutes")
+	montar(a, "a3@a.test", 3, "20 minutes")
+	montar(a, "a4@a.test", 3, "10 minutes")
+	// B: uma de prioridade 2 vencida e outra que ainda está no prazo.
+	montar(b, "b-velha@b.test", 2, "6 minutes")
+	montar(b, "b-nova@b.test", 2, "1 minute")
+	// C: mensagens normais que chegaram agora.
+	montar(c, "c1@c.test", 1, "1 second")
+	montar(c, "c2@c.test", 1, "0 seconds")
+
+	prioridades := func() map[string]int {
+		t.Helper()
+		rows, err := s.Pool.Query(ctx, `SELECT m.recipient, j.priority FROM river_job j
+		  JOIN messages m ON j.args @> jsonb_build_object('message_id', m.id::text) WHERE j.kind = 'send_message'`)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer rows.Close()
+		out := map[string]int{}
+		for rows.Next() {
+			var to string
+			var p int
+			if err := rows.Scan(&to, &p); err != nil {
+				t.Fatal(err)
+			}
+			out[to] = p
+		}
+		return out
+	}
+
+	// 1ª rodada: as 2 mais antigas de A e a vencida de B sobem; a nova de B fica.
+	if n, err := q.Age(ctx); err != nil || n != 3 {
+		t.Fatalf("1ª rodada: %d %v", n, err)
+	}
+	want := map[string]int{"a1@a.test": 1, "a2@a.test": 1, "a3@a.test": 3, "a4@a.test": 3,
+		"b-velha@b.test": 1, "b-nova@b.test": 2, "c1@c.test": 1, "c2@c.test": 1}
+	if got := prioridades(); fmt.Sprint(got) != fmt.Sprint(want) {
+		t.Fatalf("prioridades depois da 1ª rodada:\n got %v\nwant %v", got, want)
+	}
+
+	// A pega segue a prioridade e depois a espera: as envelhecidas saem antes
+	// das normais que chegaram agora, e as de A que não subiram ficam por último.
+	if err := q.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer parar(t, q)
+	prazo := time.Now().Add(15 * time.Second)
+	for _, to := range []string{"a1@a.test", "a2@a.test", "a3@a.test", "a4@a.test", "b-velha@b.test", "b-nova@b.test", "c1@c.test", "c2@c.test"} {
+		for mail.count(func(m map[string]int) int { return m[to] }) == 0 {
+			if time.Now().After(prazo) {
+				mu.Lock()
+				t.Fatalf("%s não saiu em 15 s; enviadas: %v", to, ordem)
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+	}
+	mu.Lock()
+	got := strings.Join(ordem, " ")
+	mu.Unlock()
+	if want := "a1@a.test a2@a.test b-velha@b.test c1@c.test c2@c.test b-nova@b.test a3@a.test a4@a.test"; got != want {
+		t.Fatalf("ordem de envio:\n got %s\nwant %s", got, want)
+	}
+}
+
+// Com o envelhecimento desligado nada muda, e a rodada não pega o que não está pronto.
+func TestEnvelhecimentoDesligadoEAgendadas(t *testing.T) {
+	s := novoBanco(t)
+	ctx := context.Background()
+	a := preparar(t, s, "Loja")
+	q := novaFila(t, s, newSlowMail(0), Options{Aging: -1})
+	m := enfileirar(t, q, pedidoAviso(a, "a@a.test", ""))
+	if _, err := s.Pool.Exec(ctx, `UPDATE river_job SET priority = 3, scheduled_at = now() - interval '1 hour'
+	  WHERE args @> jsonb_build_object('message_id', $1::text)`, m.ID); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := q.Age(ctx); err != nil || n != 0 {
+		t.Fatalf("desligado: %d %v", n, err)
+	}
+
+	ligada := novaFila(t, s, newSlowMail(0), Options{})
+	// Agendada (state scheduled) e já em envio (running) não são mexidas.
+	if _, err := s.Pool.Exec(ctx, `UPDATE river_job SET state = 'running', attempted_at = now(), attempt = 1
+	  WHERE args @> jsonb_build_object('message_id', $1::text)`, m.ID); err != nil {
+		t.Fatal(err)
+	}
+	futura := pedidoAviso(a, "futura@a.test", "")
+	quando := time.Now().Add(time.Hour)
+	futura.SendAt = &quando
+	f := enfileirar(t, ligada, futura)
+	if _, err := s.Pool.Exec(ctx, `UPDATE river_job SET priority = 3 WHERE args @> jsonb_build_object('message_id', $1::text)`, f.ID); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := ligada.Age(ctx); err != nil || n != 0 {
+		t.Fatalf("running e scheduled não sobem: %d %v", n, err)
+	}
+}
+
+func TestIntervaloDoEnvelhecimento(t *testing.T) {
+	for aging, want := range map[time.Duration]time.Duration{
+		5 * time.Minute: time.Minute, 2 * time.Minute: 24 * time.Second, 10 * time.Second: 2 * time.Second, time.Second: time.Second,
+	} {
+		if got := agingInterval(aging); got != want {
+			t.Errorf("agingInterval(%s) = %s, queria %s", aging, got, want)
+		}
+	}
+}
+
+// Nenhuma fica esquecida: rodada a rodada, as de A que sobraram também sobem.
+func TestEnvelhecimentoAosPoucos(t *testing.T) {
+	s := novoBanco(t)
+	ctx := context.Background()
+	a := preparar(t, s, "Loja")
+	q := novaFila(t, s, newSlowMail(0), Options{Aging: time.Minute, AgingPerClient: 2})
+	for i := range 5 {
+		m := enfileirar(t, q, pedidoAviso(a, fmt.Sprintf("a%d@a.test", i), ""))
+		if _, err := s.Pool.Exec(ctx, `UPDATE river_job SET priority = 3, scheduled_at = now() - interval '1 hour'
+		  WHERE args @> jsonb_build_object('message_id', $1::text)`, m.ID); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for i, want := range []int64{2, 2, 1, 0} {
+		if n, err := q.Age(ctx); err != nil || n != want {
+			t.Fatalf("rodada %d: %d %v, queria %d", i+1, n, err, want)
+		}
+	}
+
+	// Com outra rodada em andamento (trava segurada por outra conexão), esta não faz nada.
+	m := enfileirar(t, q, pedidoAviso(a, "outra@a.test", ""))
+	if _, err := s.Pool.Exec(ctx, `UPDATE river_job SET priority = 3, scheduled_at = now() - interval '1 hour'
+	  WHERE args @> jsonb_build_object('message_id', $1::text)`, m.ID); err != nil {
+		t.Fatal(err)
+	}
+	tx, err := s.Pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended('notifica/age-priorities', 0))`); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := q.Age(ctx); err != nil || n != 0 {
+		t.Fatalf("com a trava de outra réplica: %d %v", n, err)
+	}
+	_ = tx.Rollback(ctx)
+	if n, err := q.Age(ctx); err != nil || n != 1 {
+		t.Fatalf("depois de soltar a trava: %d %v", n, err)
+	}
+}

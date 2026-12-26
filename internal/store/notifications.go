@@ -306,6 +306,40 @@ func (s *Store) DueBacklog(ctx context.Context, tx pgx.Tx, clientID string, limi
 	return n, nil
 }
 
+// PromoteAged sobe para a prioridade 1 os envios de prioridade menor que estão
+// prontos há mais que age (desde o scheduled_at: a hora pedida, a nova tentativa
+// ou a volta do snooze). Por rodada sobem no máximo perClient de cada cliente,
+// os mais antigos dele: quem despejou milhares envelhece aos poucos e não passa
+// na frente de todo mundo de uma vez. Devolve quantos subiram (0 se outra
+// réplica está no meio de uma rodada). O snooze de quem passou do teto do
+// cliente também reescreve scheduled_at: a espera dessa mensagem recomeça.
+func (s *Store) PromoteAged(ctx context.Context, age time.Duration, perClient int) (int64, error) {
+	var n int64
+	// Uma rodada por vez entre as réplicas (troca de líder, fila de manutenção
+	// atrasada): duas juntas subiriam o dobro por cliente.
+	err := pgx.BeginFunc(ctx, s.Pool, func(tx pgx.Tx) error {
+		var ok bool
+		if err := tx.QueryRow(ctx, `SELECT pg_try_advisory_xact_lock(hashtextextended('notifica/age-priorities', 0))`).Scan(&ok); err != nil || !ok {
+			return err
+		}
+		tag, err := tx.Exec(ctx,
+			`UPDATE river_job j SET priority = 1
+			   FROM (SELECT id FROM (
+			           SELECT id, row_number() OVER (PARTITION BY args->>'client_id' ORDER BY scheduled_at, id) AS n
+			             FROM river_job
+			            WHERE state = 'available' AND queue = 'default' AND kind = 'send_message' AND priority > 1
+			              AND scheduled_at <= now() - make_interval(secs => $1)) t
+			          WHERE n <= $2) envelhecidos
+			  WHERE j.id = envelhecidos.id AND j.state = 'available' AND j.priority > 1`, age.Seconds(), perClient)
+		n = tag.RowsAffected()
+		return err
+	})
+	if err != nil {
+		return 0, fmt.Errorf("store: envelhecer prioridades: %w", err)
+	}
+	return n, nil
+}
+
 // RunningAhead conta os envios do cliente que estão rodando e começaram antes
 // deste job (ordem: início da tentativa, depois id). Jobs pegos juntos no mesmo
 // lote empatam no início e desempatam pelo id: só os primeiros seguem, nunca
