@@ -19,9 +19,12 @@ const ReadyAtKey = "ready_at_us"
 
 // agingIndex apoia a rodada de envelhecimento: só os envios de prioridade menor
 // prontos (some do índice quando sobe para 1 ou sai de available), por cliente e
-// por espera. Job sem a marca (gravado antes desta versão) conta como 0: o mais antigo.
+// por espera. Job sem a marca (gravado antes desta versão) conta como 0: o mais
+// antigo, e sobe na primeira rodada (dentro do teto por cliente). Na ordem do
+// jsonb, marca de texto ou null também conta como a mais antiga; booleano,
+// objeto ou lista, como mais nova que qualquer número (só com metadata corrompido).
 const (
-	agingIndex     = "river_job_aging_idx"
+	agingIndex     = "river_job_aging_v1_idx" // definição mudou → nome novo (IF NOT EXISTS não compara)
 	agingPredicate = `state = 'available' AND queue = 'default' AND kind = 'send_message' AND priority > 1`
 	agingReady     = `coalesce(metadata->'` + ReadyAtKey + `', '0'::jsonb)`
 )
@@ -90,21 +93,30 @@ func (s *Store) PromoteAged(ctx context.Context, age time.Duration, perClient in
 	return n, nil
 }
 
-// ensureAgingIndex cria o índice da rodada de envelhecimento depois das
-// migrations do River (a tabela river_job é dele, e o goose roda antes). Com
-// CONCURRENTLY, para não parar as inserções na fila; uma criação interrompida
-// deixa o índice inválido (o planejador o ignora e IF NOT EXISTS não refaz):
-// aqui ele é derrubado e criado de novo. Na primeira vez os jobs pendentes de
-// antes desta versão ganham a marca a partir do scheduled_at. Trava de sessão:
-// duas réplicas subindo juntas não derrubam o índice que a outra está criando.
-func (s *Store) ensureAgingIndex(ctx context.Context) error {
+// EnsureAgingIndex cria o índice da rodada de envelhecimento. Roda depois das
+// migrations do River (a tabela river_job é dele, e o goose roda antes) e fora
+// do caminho da subida: a rodada funciona sem o índice, só mais devagar. Com
+// CONCURRENTLY, para não parar as inserções na fila. Uma criação interrompida
+// (subida cancelada, réplica derrubada) deixa o índice inválido, que o
+// planejador ignora e IF NOT EXISTS não refaz: aqui ele é derrubado e criado de
+// novo. Só uma réplica por vez, por trava de sessão TENTADA (esperar numa
+// consulta seguraria um snapshot, e o CONCURRENTLY da outra réplica esperaria
+// por ela: deadlock); quem não pega a trava segue sem fazer nada. Jobs sem a
+// marca (de antes desta versão, ou gravados por uma réplica antiga durante a
+// troca) não são reescritos: contam como os mais antigos (ver agingReady).
+// Devolve se criou o índice agora.
+func (s *Store) EnsureAgingIndex(ctx context.Context) (bool, error) {
 	conn, err := s.Pool.Acquire(ctx)
 	if err != nil {
-		return err
+		return false, err
 	}
 	defer conn.Release()
-	if _, err := conn.Exec(ctx, `SELECT pg_advisory_lock(hashtextextended('notifica/aging-index', 0))`); err != nil {
-		return err
+	var ok bool
+	if err := conn.QueryRow(ctx, `SELECT pg_try_advisory_lock(hashtextextended('notifica/aging-index', 0))`).Scan(&ok); err != nil {
+		return false, err
+	}
+	if !ok {
+		return false, nil
 	}
 	defer func() {
 		_, _ = conn.Exec(context.WithoutCancel(ctx), `SELECT pg_advisory_unlock(hashtextextended('notifica/aging-index', 0))`)
@@ -113,24 +125,19 @@ func (s *Store) ensureAgingIndex(ctx context.Context) error {
 	var valid *bool
 	err = conn.QueryRow(ctx, `SELECT indisvalid FROM pg_index WHERE indexrelid = to_regclass($1)`, agingIndex).Scan(&valid)
 	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
-		return err
+		return false, err
 	}
 	if valid != nil && *valid {
-		return nil
-	}
-	if _, err := conn.Exec(ctx, `UPDATE river_job
-		   SET metadata = metadata || jsonb_build_object('`+ReadyAtKey+`', (extract(epoch FROM scheduled_at) * 1000000)::bigint)
-		 WHERE kind = 'send_message' AND state IN ('available', 'scheduled', 'retryable') AND NOT metadata ? '`+ReadyAtKey+`'`); err != nil {
-		return fmt.Errorf("marcar jobs antigos: %w", err)
+		return false, nil
 	}
 	if valid != nil { // existe, mas inválido
 		if _, err := conn.Exec(ctx, `DROP INDEX CONCURRENTLY IF EXISTS `+agingIndex); err != nil {
-			return fmt.Errorf("derrubar índice inválido: %w", err)
+			return false, fmt.Errorf("store: derrubar índice inválido do envelhecimento: %w", err)
 		}
 	}
 	if _, err := conn.Exec(ctx, `CREATE INDEX CONCURRENTLY IF NOT EXISTS `+agingIndex+`
 		ON river_job ((args->>'client_id'), (`+agingReady+`), id) WHERE `+agingPredicate); err != nil {
-		return fmt.Errorf("criar índice: %w", err)
+		return false, fmt.Errorf("store: criar índice do envelhecimento: %w", err)
 	}
-	return nil
+	return true, nil
 }

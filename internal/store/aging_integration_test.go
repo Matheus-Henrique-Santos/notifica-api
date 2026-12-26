@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"math/rand/v2"
 	"slices"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -140,45 +142,89 @@ func TestPromoteAgedIgualAConsultaAntiga(t *testing.T) {
 	}
 }
 
-// Uma criação interrompida deixa o índice inválido: a migração seguinte o refaz
-// e marca os jobs que estão sem a marca.
-func TestIndiceDoEnvelhecimentoInvalidoERefeito(t *testing.T) {
+// Uma criação interrompida deixa o índice inválido: a chamada seguinte o refaz.
+// Índice válido não é mexido, e réplicas subindo juntas não se travam.
+func TestIndiceDoEnvelhecimento(t *testing.T) {
 	s := novoBanco(t)
 	ctx := context.Background()
-	valido := func() bool {
+	estado := func() (oid uint32, valido bool) {
 		t.Helper()
-		var v bool
-		if err := s.Pool.QueryRow(ctx, `SELECT indisvalid FROM pg_index WHERE indexrelid = to_regclass($1)`, agingIndex).Scan(&v); err != nil {
+		if err := s.Pool.QueryRow(ctx, `SELECT indexrelid::oid, indisvalid FROM pg_index WHERE indexrelid = to_regclass($1)`, agingIndex).Scan(&oid, &valido); err != nil {
 			t.Fatal(err)
 		}
-		return v
+		return
 	}
-	if !valido() {
-		t.Fatal("índice inválido logo depois da migração")
+	oid, valido := estado()
+	if !valido {
+		t.Fatal("índice inválido logo depois de criado")
 	}
-	c := "cli"
-	sem := novoJob(t, s, &c, 3, "available", nil)
+	if criou, err := s.EnsureAgingIndex(ctx); err != nil || criou {
+		t.Fatalf("índice válido foi recriado: %v %v", criou, err)
+	}
+	if o, _ := estado(); o != oid {
+		t.Fatal("índice válido trocou de oid")
+	}
+
+	// A rodada usa o índice (sem seq scan disponível, o plano diz qual índice leu).
+	tx, err := s.Pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	if _, err := tx.Exec(ctx, `SET LOCAL enable_seqscan = off`); err != nil {
+		t.Fatal(err)
+	}
+	var plano strings.Builder
+	rows, err := tx.Query(ctx, `EXPLAIN WITH RECURSIVE `+agingCandidates+` SELECT id FROM envelhecidos`, []byte(`0`), 5)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for rows.Next() {
+		var l string
+		if err := rows.Scan(&l); err != nil {
+			t.Fatal(err)
+		}
+		plano.WriteString(l + "\n")
+	}
+	rows.Close()
+	if strings.Count(plano.String(), agingIndex) < 3 || strings.Contains(plano.String(), "Sort") {
+		t.Fatalf("a rodada não percorre o índice (skip-scan, por cliente e sem cliente):\n%s", plano.String())
+	}
+	_ = tx.Rollback(ctx)
+
 	if _, err := s.Pool.Exec(ctx, `UPDATE pg_index SET indisvalid = false WHERE indexrelid = to_regclass($1)`, agingIndex); err != nil {
 		t.Fatal(err)
 	}
-	if valido() {
+	if _, valido := estado(); valido {
 		t.Fatal("não consegui simular o índice inválido")
 	}
-	if _, err := s.Migrate(ctx); err != nil {
-		t.Fatal(err)
+	// Três réplicas ao mesmo tempo: uma refaz, as outras seguem sem esperar (nada de deadlock).
+	var (
+		wg     sync.WaitGroup
+		mu     sync.Mutex
+		criou  int
+		falhas []error
+	)
+	for range 3 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			c, err := s.EnsureAgingIndex(ctx)
+			mu.Lock()
+			defer mu.Unlock()
+			if err != nil {
+				falhas = append(falhas, err)
+			}
+			if c {
+				criou++
+			}
+		}()
 	}
-	if !valido() {
-		t.Fatal("a migração não refez o índice inválido")
+	wg.Wait()
+	if len(falhas) > 0 || criou != 1 {
+		t.Fatalf("3 réplicas juntas: criou %d vezes, erros %v", criou, falhas)
 	}
-	var marcado bool
-	if err := s.Pool.QueryRow(ctx, `SELECT metadata ? $2 FROM river_job WHERE id = $1`, sem, ReadyAtKey).Scan(&marcado); err != nil {
-		t.Fatal(err)
-	}
-	if !marcado {
-		t.Fatal("job sem marca não recebeu o scheduled_at como marca")
-	}
-	// Índice válido: a migração não mexe de novo (nem varre os jobs).
-	if _, err := s.Migrate(ctx); err != nil {
-		t.Fatal(err)
+	if o, valido := estado(); !valido || o == oid {
+		t.Fatal("o índice inválido não foi refeito")
 	}
 }

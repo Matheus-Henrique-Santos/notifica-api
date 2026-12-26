@@ -80,6 +80,9 @@ func novoBanco(t *testing.T) *store.Store {
 	if _, err := s.Migrate(ctx); err != nil {
 		t.Fatal(err)
 	}
+	if _, err := s.EnsureAgingIndex(ctx); err != nil {
+		t.Fatal(err)
+	}
 	return s
 }
 

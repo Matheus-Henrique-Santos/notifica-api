@@ -89,9 +89,6 @@ func (s *Store) Migrate(ctx context.Context) (int, error) {
 	if err != nil {
 		return 0, fmt.Errorf("store: migrations da fila: %w", err)
 	}
-	if err := s.ensureAgingIndex(ctx); err != nil {
-		return 0, fmt.Errorf("store: índice do envelhecimento: %w", err)
-	}
 	return len(results) + len(res.Versions), nil
 }
 
