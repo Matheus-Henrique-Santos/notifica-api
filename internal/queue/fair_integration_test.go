@@ -414,8 +414,13 @@ func TestEnvelhecimentoDaPrioridade(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer parar(t, q)
+	prazo := time.Now().Add(15 * time.Second)
 	for _, to := range []string{"a1@a.test", "a2@a.test", "a3@a.test", "a4@a.test", "b-velha@b.test", "b-nova@b.test", "c1@c.test", "c2@c.test"} {
 		for mail.count(func(m map[string]int) int { return m[to] }) == 0 {
+			if time.Now().After(prazo) {
+				mu.Lock()
+				t.Fatalf("%s não saiu em 15 s; enviadas: %v", to, ordem)
+			}
 			time.Sleep(20 * time.Millisecond)
 		}
 	}
@@ -467,5 +472,46 @@ func TestIntervaloDoEnvelhecimento(t *testing.T) {
 		if got := agingInterval(aging); got != want {
 			t.Errorf("agingInterval(%s) = %s, queria %s", aging, got, want)
 		}
+	}
+}
+
+// Nenhuma fica esquecida: rodada a rodada, as de A que sobraram também sobem.
+func TestEnvelhecimentoAosPoucos(t *testing.T) {
+	s := novoBanco(t)
+	ctx := context.Background()
+	a := preparar(t, s, "Loja")
+	q := novaFila(t, s, newSlowMail(0), Options{Aging: time.Minute, AgingPerClient: 2})
+	for i := range 5 {
+		m := enfileirar(t, q, pedidoAviso(a, fmt.Sprintf("a%d@a.test", i), ""))
+		if _, err := s.Pool.Exec(ctx, `UPDATE river_job SET priority = 3, scheduled_at = now() - interval '1 hour'
+		  WHERE args @> jsonb_build_object('message_id', $1::text)`, m.ID); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for i, want := range []int64{2, 2, 1, 0} {
+		if n, err := q.Age(ctx); err != nil || n != want {
+			t.Fatalf("rodada %d: %d %v, queria %d", i+1, n, err, want)
+		}
+	}
+
+	// Com outra rodada em andamento (trava segurada por outra conexão), esta não faz nada.
+	m := enfileirar(t, q, pedidoAviso(a, "outra@a.test", ""))
+	if _, err := s.Pool.Exec(ctx, `UPDATE river_job SET priority = 3, scheduled_at = now() - interval '1 hour'
+	  WHERE args @> jsonb_build_object('message_id', $1::text)`, m.ID); err != nil {
+		t.Fatal(err)
+	}
+	tx, err := s.Pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended('notifica/age-priorities', 0))`); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := q.Age(ctx); err != nil || n != 0 {
+		t.Fatalf("com a trava de outra réplica: %d %v", n, err)
+	}
+	_ = tx.Rollback(ctx)
+	if n, err := q.Age(ctx); err != nil || n != 1 {
+		t.Fatalf("depois de soltar a trava: %d %v", n, err)
 	}
 }
