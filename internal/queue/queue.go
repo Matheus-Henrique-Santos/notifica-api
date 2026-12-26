@@ -53,6 +53,12 @@ type Options struct {
 	// BacklogStep: com mais que isso na fila, as mensagens novas do cliente
 	// entram com prioridade menor (2; mais que 10× → 3). Padrão 100.
 	BacklogStep int
+	// Aging: mensagem de prioridade menor pronta há mais que isso passa a valer
+	// como normal (1), até AgingPerClient por cliente a cada rodada (padrão
+	// 5 min; < 0 desliga). AgingPerClient padrão: o teto do cliente, ou Workers
+	// sem teto. A rodada roda a cada Aging/5, entre 1 s e 1 min.
+	Aging          time.Duration
+	AgingPerClient int
 	// SweepInterval é o intervalo da varredura de mensagens presas (padrão 5 min;
 	// < 0 desliga). SweepMinAge é quanto uma mensagem fica parada antes de ser
 	// considerada (padrão 1 min; < 0 = qualquer idade).
@@ -76,7 +82,10 @@ type Queue struct {
 	max    int
 	step   int
 	minAge time.Duration
-	log    *slog.Logger
+	// aging (< 0 = desligado) e agingPerClient: ver Options.Aging.
+	aging          time.Duration
+	agingPerClient int
+	log            *slog.Logger
 }
 
 // MaxRequeue é quantas vezes a varredura recoloca uma mensagem na fila antes de desistir.
@@ -106,13 +115,26 @@ func New(s *store.Store, mail mailer.Sender, from string, log *slog.Logger, o Op
 		o.SweepMinAge = time.Minute
 	}
 	o.SweepMinAge = max(0, o.SweepMinAge) // < 0 = qualquer idade (testes)
-	q := &Queue{store: s, max: o.MaxAttempts, step: o.BacklogStep, minAge: o.SweepMinAge, log: log}
+	if o.Aging == 0 {
+		o.Aging = 5 * time.Minute
+	}
+	if o.AgingPerClient <= 0 {
+		o.AgingPerClient = o.ClientMaxRunning
+		if o.AgingPerClient <= 0 {
+			o.AgingPerClient = o.Workers
+		}
+	}
+	q := &Queue{store: s, max: o.MaxAttempts, step: o.BacklogStep, minAge: o.SweepMinAge,
+		aging: o.Aging, agingPerClient: o.AgingPerClient, log: log}
 	workers := river.NewWorkers()
 	if err := river.AddWorkerSafely(workers, &sendWorker{store: s, mail: mail, from: from, log: log, whatsapp: o.WhatsApp,
 		clientMax: o.ClientMaxRunning, metrics: o.Metrics}); err != nil {
 		return nil, err
 	}
 	if err := river.AddWorkerSafely(workers, &sweepWorker{q: q}); err != nil {
+		return nil, err
+	}
+	if err := river.AddWorkerSafely(workers, &agingWorker{q: q}); err != nil {
 		return nil, err
 	}
 	if o.WebhookHTTP == nil {
@@ -139,6 +161,15 @@ func New(s *store.Store, mail mailer.Sender, from string, log *slog.Logger, o Op
 			},
 			&river.PeriodicJobOpts{RunOnStart: true},
 		)}
+	}
+	if o.Aging > 0 {
+		cfg.PeriodicJobs = append(cfg.PeriodicJobs, river.NewPeriodicJob(
+			river.PeriodicInterval(agingInterval(o.Aging)),
+			func() (river.JobArgs, *river.InsertOpts) {
+				return AgeArgs{}, &river.InsertOpts{Queue: queueMaintenance, MaxAttempts: 1}
+			},
+			&river.PeriodicJobOpts{},
+		))
 	}
 	if o.RetryBase > 0 {
 		cfg.RetryPolicy = quadraticRetry{base: o.RetryBase}
@@ -213,6 +244,45 @@ func (q *Queue) Sweep(ctx context.Context) (store.SweepResult, error) {
 			"quantidade", len(res.Unknown), "mensagens", res.Unknown)
 	}
 	return res, nil
+}
+
+// agingInterval é de quanto em quanto tempo a rodada de envelhecimento roda:
+// um quinto do prazo, para a mensagem subir pouco depois de vencer, entre 1 s e 1 min.
+func agingInterval(aging time.Duration) time.Duration {
+	return min(max(aging/5, time.Second), time.Minute)
+}
+
+// Age sobe para a prioridade normal as mensagens de prioridade menor que
+// esperam há mais que o prazo de envelhecimento, sem que um cliente passe na
+// frente dos outros de uma vez (ver store.PromoteAged). Desligado: não faz nada.
+func (q *Queue) Age(ctx context.Context) (int64, error) {
+	if q.aging <= 0 {
+		return 0, nil
+	}
+	n, err := q.store.PromoteAged(ctx, q.aging, q.agingPerClient)
+	if err != nil {
+		return 0, err
+	}
+	if n > 0 {
+		q.log.Info("fila: mensagens que esperavam demais passaram à prioridade normal", "quantidade", n)
+	}
+	return n, nil
+}
+
+// AgeArgs é o job periódico do envelhecimento de prioridade.
+type AgeArgs struct{}
+
+// Kind identifica o job do envelhecimento.
+func (AgeArgs) Kind() string { return "age_priorities" }
+
+type agingWorker struct {
+	river.WorkerDefaults[AgeArgs]
+	q *Queue
+}
+
+func (w *agingWorker) Work(ctx context.Context, _ *river.Job[AgeArgs]) error {
+	_, err := w.q.Age(ctx)
+	return err
 }
 
 const queueMaintenance = "maintenance"

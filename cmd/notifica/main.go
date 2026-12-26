@@ -128,6 +128,7 @@ func serve(log *slog.Logger) error {
 		Workers:          cfg.QueueWorkers,
 		ClientMaxRunning: clientMaxRunning(cfg.QueueClientMaxRunning),
 		SweepInterval:    cfg.QueueSweepInterval,
+		Aging:            queueAging(cfg.QueueAging),
 		Metrics:          reg,
 	})
 	if err != nil {
@@ -276,6 +277,15 @@ func blockedKeys(cfg config.Config) []string {
 		return []string{config.DevKey}
 	}
 	return nil
+}
+
+// queueAging traduz QUEUE_AGING (0 = desligado) para a fila, onde 0 é "use o
+// padrão" e negativo desliga.
+func queueAging(d time.Duration) time.Duration {
+	if d == 0 {
+		return -1
+	}
+	return d
 }
 
 // clientMaxRunning traduz QUEUE_CLIENT_MAX_RUNNING (0 = sem teto) para a fila,
