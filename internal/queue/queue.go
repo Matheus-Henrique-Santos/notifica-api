@@ -6,6 +6,7 @@ package queue
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -199,13 +200,21 @@ func (q *Queue) Enqueue(ctx context.Context, m messages.Message) (messages.Messa
 // insertJob agenda o envio da mensagem na transação dela. Cliente com muita
 // coisa na fila recebe prioridade menor: as mensagens dos outros passam na frente.
 func (q *Queue) insertJob(ctx context.Context, tx pgx.Tx, m messages.Message) error {
-	n, err := q.store.DueBacklog(ctx, tx, m.ClientID, 10*q.step+1)
+	n, now, err := q.store.DueBacklog(ctx, tx, m.ClientID, 10*q.step+1)
 	if err != nil {
 		return err
 	}
+	ready := now
 	opts := &river.InsertOpts{MaxAttempts: q.max, Priority: priorityFor(n, q.step)}
 	if m.SendAt != nil {
 		opts.ScheduledAt = *m.SendAt
+		if m.SendAt.After(now) {
+			ready = *m.SendAt
+		}
+	}
+	// "Pronta desde": a espera do envelhecimento conta daí (ver store.ReadyAtKey).
+	if opts.Metadata, err = json.Marshal(map[string]int64{store.ReadyAtKey: ready.UnixMicro()}); err != nil {
+		return err
 	}
 	_, err = q.client.InsertTx(ctx, tx, SendArgs{MessageID: m.ID, ClientID: m.ClientID}, opts)
 	return err
@@ -437,6 +446,12 @@ func (w *sendWorker) Work(ctx context.Context, job *river.Job[SendArgs]) error {
 			// a janela pode ter mudado, e o backoff pode cair dentro dela.
 			now := time.Now()
 			if next := recipients.NextAllowed(now, dest.Location(), dest.Quiet); next.After(now) {
+				// Fora do horário a mensagem não está pronta: a espera do
+				// envelhecimento recomeça no fim da janela, como num agendamento.
+				// (O snooze do teto do cliente, acima, mantém a marca.)
+				if err := river.MetadataSet(ctx, store.ReadyAtKey, next.UnixMicro()); err != nil {
+					return err
+				}
 				return river.JobSnooze(next.Sub(now))
 			}
 		}
