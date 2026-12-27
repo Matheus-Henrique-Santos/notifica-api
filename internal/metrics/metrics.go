@@ -57,14 +57,25 @@ type Registry struct {
 	dur   map[string]*histogram
 	queue QueueCounter
 	log   *slog.Logger
+	// Rodadas de envelhecimento por caminho e o que a última encontrou.
+	agingRounds map[string]uint64
+	agingSeen   bool
+	agingReady  bool
 }
+
+// Caminhos da rodada de envelhecimento de prioridade.
+const (
+	AgingPathIndex  = "index"  // índice parcial: ~1 ms com 1 milhão de jobs
+	AgingPathWindow = "window" // consulta de janela, cresce com a fila
+)
 
 // New cria o registro; queue pode ser nil (sem a métrica de fila).
 func New(queue QueueCounter, log *slog.Logger) *Registry {
 	if log == nil {
 		log = slog.New(slog.DiscardHandler)
 	}
-	return &Registry{sends: map[[2]string]uint64{}, dur: map[string]*histogram{}, queue: queue, log: log}
+	return &Registry{sends: map[[2]string]uint64{}, dur: map[string]*histogram{}, agingRounds: map[string]uint64{},
+		queue: queue, log: log}
 }
 
 func known(v string, set []string) string {
@@ -106,6 +117,22 @@ func (r *Registry) ObserveSend(channel string, d time.Duration) {
 	}
 	h.sum += s
 	h.n++
+}
+
+// AgingRound conta uma rodada de envelhecimento e guarda se ela achou o índice
+// válido. Registro nil não faz nada.
+func (r *Registry) AgingRound(indexed bool) {
+	if r == nil {
+		return
+	}
+	path := AgingPathWindow
+	if indexed {
+		path = AgingPathIndex
+	}
+	r.mu.Lock()
+	r.agingRounds[path]++
+	r.agingSeen, r.agingReady = true, indexed
+	r.mu.Unlock()
 }
 
 // Handler serve GET /metrics.
@@ -151,6 +178,21 @@ func (r *Registry) write(ctx context.Context, b *strings.Builder) {
 		fmt.Fprintf(b, "notifica_send_duration_seconds_bucket{channel=%q,le=\"+Inf\"} %d\n", ch, h.n)
 		fmt.Fprintf(b, "notifica_send_duration_seconds_sum{channel=%q} %s\n", ch, formatFloat(h.sum))
 		fmt.Fprintf(b, "notifica_send_duration_seconds_count{channel=%q} %d\n", ch, h.n)
+	}
+	b.WriteString("# HELP notifica_aging_rounds_total Rodadas do envelhecimento de prioridade por caminho: index (índice parcial) ou window (consulta de janela, lenta com fila grande).\n")
+	b.WriteString("# TYPE notifica_aging_rounds_total counter\n")
+	for _, path := range []string{AgingPathIndex, AgingPathWindow} {
+		fmt.Fprintf(b, "notifica_aging_rounds_total{path=%q} %d\n", path, r.agingRounds[path])
+	}
+	// Só depois da 1ª rodada (envelhecimento desligado: a série não existe).
+	if r.agingSeen {
+		ready := 0
+		if r.agingReady {
+			ready = 1
+		}
+		b.WriteString("# HELP notifica_aging_index_ready 1 se a última rodada do envelhecimento achou o índice válido; 0 = rodando pela consulta lenta.\n")
+		b.WriteString("# TYPE notifica_aging_index_ready gauge\n")
+		fmt.Fprintf(b, "notifica_aging_index_ready %d\n", ready)
 	}
 	r.mu.Unlock()
 

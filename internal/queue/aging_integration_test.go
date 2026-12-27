@@ -2,8 +2,14 @@ package queue
 
 import (
 	"context"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
+
+	"github.com/Matheus-Henrique-Santos/notifica-api/internal/metrics"
 
 	"github.com/Matheus-Henrique-Santos/notifica-api/internal/messages"
 	"github.com/Matheus-Henrique-Santos/notifica-api/internal/recipients"
@@ -141,7 +147,8 @@ func TestRodadaRecriaOIndice(t *testing.T) {
 		t.Fatal(err)
 	}
 	c := preparar(t, s, "Loja")
-	q := novaFila(t, s, newSlowMail(0), Options{Aging: time.Minute})
+	reg := metrics.New(nil, nil)
+	q := novaFila(t, s, newSlowMail(0), Options{Aging: time.Minute, Metrics: reg})
 	m := enfileirar(t, q, pedidoAviso(c, "a@a.test", ""))
 	if _, err := s.Pool.Exec(ctx, `UPDATE river_job SET priority = 3, `+umaHoraPronta+`
 	  WHERE args @> jsonb_build_object('message_id', $1::text)`, m.ID); err != nil {
@@ -162,7 +169,26 @@ func TestRodadaRecriaOIndice(t *testing.T) {
 		}
 		time.Sleep(20 * time.Millisecond)
 	}
+	// A rodada sem índice aparece nas métricas; com ele de volta, também.
+	temMetricas(t, reg, `notifica_aging_rounds_total{path="window"} 1`, `notifica_aging_index_ready 0`)
+	if _, err := q.Age(ctx); err != nil {
+		t.Fatal(err)
+	}
+	temMetricas(t, reg, `notifica_aging_rounds_total{path="index"} 1`, `notifica_aging_rounds_total{path="window"} 1`,
+		`notifica_aging_index_ready 1`)
 	if err := q.Stop(ctx); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func temMetricas(t *testing.T, reg *metrics.Registry, linhas ...string) {
+	t.Helper()
+	rec := httptest.NewRecorder()
+	reg.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+	corpo, _ := io.ReadAll(rec.Body)
+	for _, l := range linhas {
+		if !strings.Contains(string(corpo), l+"\n") {
+			t.Errorf("faltou %q em:\n%s", l, corpo)
+		}
 	}
 }
