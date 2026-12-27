@@ -70,6 +70,15 @@ envelhecidos(id) AS (
      WHERE n <= $2
 )`
 
+// agingChoice escolhe a consulta da rodada: skip-scan pelo índice, ou a janela
+// sobre a fila inteira quando o índice não está pronto.
+func agingChoice(indexed bool) string {
+	if indexed {
+		return `RECURSIVE ` + agingCandidates
+	}
+	return agingWindow
+}
+
 // AgingIndexReady diz se o índice da rodada de envelhecimento existe e é válido.
 func (s *Store) AgingIndexReady(ctx context.Context) (bool, error) {
 	var ok bool
@@ -102,10 +111,7 @@ func (s *Store) PromoteAged(ctx context.Context, age time.Duration, perClient in
 			age.Seconds(), agingIndex).Scan(&ok, &cutoff, &indexed); err != nil || !ok {
 			return err
 		}
-		escolha := `RECURSIVE ` + agingCandidates
-		if !indexed {
-			escolha = agingWindow
-		}
+		escolha := agingChoice(indexed)
 		// A linha pode ter sido pega (running) ou subido entre a escolha e a
 		// gravação: a condição repetida no UPDATE é conferida de novo nela.
 		tag, err := tx.Exec(ctx, `WITH `+escolha+`

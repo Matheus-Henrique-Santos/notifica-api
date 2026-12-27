@@ -94,7 +94,11 @@ type Queue struct {
 	bg        context.Context
 	bgCancel  context.CancelFunc
 	building  atomic.Bool
+	buildMu   sync.Mutex // protege stopped, buildDone.Add e o espaçamento das tentativas
+	stopped   bool
 	buildDone sync.WaitGroup
+	failures  int       // tentativas seguidas que falharam
+	nextBuild time.Time // antes disso não tenta de novo (espera dobra a cada falha, até 1 h)
 }
 
 // MaxRequeue é quantas vezes a varredura recoloca uma mensagem na fila antes de desistir.
@@ -199,6 +203,9 @@ func (q *Queue) Start(ctx context.Context) error { return q.client.Start(ctx) }
 
 // Stop espera os envios em andamento terminarem (ou o ctx vencer).
 func (q *Queue) Stop(ctx context.Context) error {
+	q.buildMu.Lock()
+	q.stopped = true
+	q.buildMu.Unlock()
 	q.bgCancel()
 	err := q.client.Stop(ctx)
 	q.buildDone.Wait()
@@ -303,8 +310,12 @@ func (q *Queue) Age(ctx context.Context) (int64, error) {
 // buildAgingIndex cria o índice do envelhecimento em segundo plano, se ainda
 // não há uma criação em andamento neste processo (entre réplicas, a trava do
 // store deixa só uma). Fora do job: o CONCURRENTLY pode passar do prazo dele.
+// Falhou: a próxima tentativa espera 1 min, dobrando até 1 h (cada criação
+// varre a tabela inteira).
 func (q *Queue) buildAgingIndex() {
-	if !q.building.CompareAndSwap(false, true) {
+	q.buildMu.Lock()
+	defer q.buildMu.Unlock()
+	if q.stopped || time.Now().Before(q.nextBuild) || !q.building.CompareAndSwap(false, true) {
 		return
 	}
 	q.buildDone.Add(1)
@@ -312,10 +323,24 @@ func (q *Queue) buildAgingIndex() {
 		defer q.buildDone.Done()
 		defer q.building.Store(false)
 		criou, err := q.store.EnsureAgingIndex(q.bg)
-		switch {
-		case err != nil && q.bg.Err() == nil:
-			q.log.Warn("fila: índice do envelhecimento não criado; a rodada segue pela consulta lenta", "erro", err)
-		case criou:
+		if q.bg.Err() != nil {
+			return
+		}
+		q.buildMu.Lock()
+		defer q.buildMu.Unlock()
+		if err != nil {
+			q.failures++
+			q.nextBuild = time.Now().Add(min(time.Minute<<min(q.failures-1, 6), time.Hour))
+			level := slog.LevelWarn
+			if q.failures >= 3 {
+				level = slog.LevelError
+			}
+			q.log.Log(q.bg, level, "fila: índice do envelhecimento não criado; a rodada segue pela consulta lenta",
+				"erro", err, "falhas_seguidas", q.failures, "proxima_tentativa", q.nextBuild)
+			return
+		}
+		q.failures, q.nextBuild = 0, time.Time{}
+		if criou {
 			q.log.Info("fila: índice do envelhecimento criado")
 		}
 	}()

@@ -248,6 +248,11 @@ func TestPromoteAgedSemIndice(t *testing.T) {
 	if ok, err := s.AgingIndexReady(ctx); err != nil || ok {
 		t.Fatalf("índice inválido dado como pronto: %v %v", ok, err)
 	}
+	// Sem índice o skip-scan varreria a fila uma vez por cliente: a escolha é a janela.
+	if !strings.Contains(agingChoice(false), "row_number()") || strings.Contains(agingChoice(false), "RECURSIVE") ||
+		!strings.Contains(agingChoice(true), "RECURSIVE") {
+		t.Fatal("agingChoice não troca de consulta conforme o índice")
+	}
 	if n, err := s.PromoteAged(ctx, 5*time.Minute, 2); err != nil || n != 4 { // 2 de a, 1 de b, 1 sem cliente
 		t.Fatalf("com índice inválido: %d %v", n, err)
 	}
