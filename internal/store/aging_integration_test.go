@@ -228,3 +228,36 @@ func TestIndiceDoEnvelhecimento(t *testing.T) {
 		t.Fatal("o índice inválido não foi refeito")
 	}
 }
+
+// Sem o índice (ausente ou inválido) a rodada não para: escolhe o mesmo pela
+// consulta de janela.
+func TestPromoteAgedSemIndice(t *testing.T) {
+	s := novoBanco(t)
+	ctx := context.Background()
+	a, b := "a", "b"
+	velha, nova := 30, 1
+	for range 3 {
+		novoJob(t, s, &a, 3, "available", &velha)
+	}
+	novoJob(t, s, &b, 2, "available", &velha)
+	novoJob(t, s, &b, 2, "available", &nova)
+	novoJob(t, s, nil, 3, "available", &velha)
+	if _, err := s.Pool.Exec(ctx, `UPDATE pg_index SET indisvalid = false WHERE indexrelid = to_regclass($1)`, agingIndex); err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := s.AgingIndexReady(ctx); err != nil || ok {
+		t.Fatalf("índice inválido dado como pronto: %v %v", ok, err)
+	}
+	if n, err := s.PromoteAged(ctx, 5*time.Minute, 2); err != nil || n != 4 { // 2 de a, 1 de b, 1 sem cliente
+		t.Fatalf("com índice inválido: %d %v", n, err)
+	}
+	if _, err := s.Pool.Exec(ctx, `DROP INDEX `+agingIndex); err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := s.AgingIndexReady(ctx); err != nil || ok {
+		t.Fatalf("índice ausente dado como pronto: %v %v", ok, err)
+	}
+	if n, err := s.PromoteAged(ctx, 5*time.Minute, 2); err != nil || n != 1 { // a última de a
+		t.Fatalf("sem índice: %d %v", n, err)
+	}
+}

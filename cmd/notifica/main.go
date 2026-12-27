@@ -236,7 +236,13 @@ func migrate(log *slog.Logger) error {
 	if err != nil {
 		return err
 	}
-	log.Info("índice do envelhecimento conferido", "criado_agora", criou)
+	if ok, err := s.AgingIndexReady(ctx); err != nil {
+		return err
+	} else if !ok {
+		log.Warn("índice do envelhecimento ainda não está pronto (outra réplica criando); a fila tenta de novo sozinha")
+	} else {
+		log.Info("índice do envelhecimento pronto", "criado_agora", criou)
+	}
 	return nil
 }
 

@@ -24,7 +24,7 @@ const ReadyAtKey = "ready_at_us"
 // jsonb, marca de texto ou null também conta como a mais antiga; booleano,
 // objeto ou lista, como mais nova que qualquer número (só com metadata corrompido).
 const (
-	agingIndex     = "river_job_aging_v1_idx" // definição mudou → nome novo (IF NOT EXISTS não compara)
+	agingIndex     = "river_job_aging_v1_idx" // nome versionado: mudou a definição → nome novo (IF NOT EXISTS não compara)
 	agingPredicate = `state = 'available' AND queue = 'default' AND kind = 'send_message' AND priority > 1`
 	agingReady     = `coalesce(metadata->'` + ReadyAtKey + `', '0'::jsonb)`
 )
@@ -57,6 +57,28 @@ envelhecidos(id) AS (
       ORDER BY args->>'client_id', ` + agingReady + `, id LIMIT $2)
 )`
 
+// agingWindow é a mesma escolha de agingCandidates por janela sobre todos os
+// envios de prioridade menor prontos (lê e ordena a fila inteira): só para
+// quando o índice ainda não existe ou ficou inválido. Sem o índice, o skip-scan
+// varreria a fila uma vez por cliente.
+const agingWindow = `
+envelhecidos(id) AS (
+    SELECT id FROM (
+        SELECT id, row_number() OVER (PARTITION BY args->>'client_id' ORDER BY ` + agingReady + `, id) AS n
+          FROM river_job
+         WHERE ` + agingPredicate + ` AND ` + agingReady + ` <= $1::jsonb) t
+     WHERE n <= $2
+)`
+
+// AgingIndexReady diz se o índice da rodada de envelhecimento existe e é válido.
+func (s *Store) AgingIndexReady(ctx context.Context) (bool, error) {
+	var ok bool
+	err := s.Pool.QueryRow(ctx, agingIndexValid, agingIndex).Scan(&ok)
+	return ok, err
+}
+
+const agingIndexValid = `SELECT coalesce((SELECT indisvalid FROM pg_index WHERE indexrelid = to_regclass($1)), false)`
+
 // PromoteAged sobe para a prioridade 1 os envios de prioridade menor prontos há
 // mais que age (desde a marca ReadyAtKey: a hora em que entraram na fila, a hora
 // pedida no agendamento ou o fim do horário de silêncio; o snooze do teto do
@@ -70,18 +92,23 @@ func (s *Store) PromoteAged(ctx context.Context, age time.Duration, perClient in
 	// atrasada): duas juntas subiriam o dobro por cliente.
 	err := pgx.BeginFunc(ctx, s.Pool, func(tx pgx.Tx) error {
 		var (
-			ok     bool
-			cutoff []byte
+			ok, indexed bool
+			cutoff      []byte
 		)
 		if err := tx.QueryRow(ctx,
 			`SELECT pg_try_advisory_xact_lock(hashtextextended('notifica/age-priorities', 0)),
-			        to_jsonb((extract(epoch FROM now() - make_interval(secs => $1)) * 1000000)::bigint)`,
-			age.Seconds()).Scan(&ok, &cutoff); err != nil || !ok {
+			        to_jsonb((extract(epoch FROM now() - make_interval(secs => $1)) * 1000000)::bigint),
+			        coalesce((SELECT indisvalid FROM pg_index WHERE indexrelid = to_regclass($2)), false)`,
+			age.Seconds(), agingIndex).Scan(&ok, &cutoff, &indexed); err != nil || !ok {
 			return err
+		}
+		escolha := `RECURSIVE ` + agingCandidates
+		if !indexed {
+			escolha = agingWindow
 		}
 		// A linha pode ter sido pega (running) ou subido entre a escolha e a
 		// gravação: a condição repetida no UPDATE é conferida de novo nela.
-		tag, err := tx.Exec(ctx, `WITH RECURSIVE `+agingCandidates+`
+		tag, err := tx.Exec(ctx, `WITH `+escolha+`
 			UPDATE river_job j SET priority = 1 FROM envelhecidos e
 			 WHERE j.id = e.id AND j.state = 'available' AND j.priority > 1`, cutoff, perClient)
 		n = tag.RowsAffected()

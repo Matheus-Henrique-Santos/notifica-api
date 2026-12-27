@@ -131,3 +131,38 @@ func TestSilencioRecomecaAEsperaNoFimDaJanela(t *testing.T) {
 		time.Sleep(50 * time.Millisecond)
 	}
 }
+
+// A rodada sem índice (criação interrompida em outra réplica) tenta criá-lo de
+// novo em segundo plano e segue promovendo.
+func TestRodadaRecriaOIndice(t *testing.T) {
+	s := novoBanco(t)
+	ctx := context.Background()
+	if _, err := s.Pool.Exec(ctx, `DROP INDEX IF EXISTS river_job_aging_v1_idx`); err != nil {
+		t.Fatal(err)
+	}
+	c := preparar(t, s, "Loja")
+	q := novaFila(t, s, newSlowMail(0), Options{Aging: time.Minute})
+	m := enfileirar(t, q, pedidoAviso(c, "a@a.test", ""))
+	if _, err := s.Pool.Exec(ctx, `UPDATE river_job SET priority = 3, `+umaHoraPronta+`
+	  WHERE args @> jsonb_build_object('message_id', $1::text)`, m.ID); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := q.Age(ctx); err != nil || n != 1 {
+		t.Fatalf("rodada sem índice: %d %v", n, err)
+	}
+	prazo := time.Now().Add(10 * time.Second)
+	for {
+		if ok, err := s.AgingIndexReady(ctx); err != nil {
+			t.Fatal(err)
+		} else if ok {
+			break
+		}
+		if time.Now().After(prazo) {
+			t.Fatal("a rodada não recriou o índice em 10 s")
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if err := q.Stop(ctx); err != nil {
+		t.Fatal(err)
+	}
+}
