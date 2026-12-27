@@ -363,7 +363,8 @@ func TestEnvelhecimentoDaPrioridade(t *testing.T) {
 	montar := func(cl clients.Client, to string, prioridade int, espera string) {
 		t.Helper()
 		m := enfileirar(t, q, pedidoAviso(cl, to, ""))
-		exec(`UPDATE river_job SET priority = $2, scheduled_at = now() - $3::interval
+		exec(`UPDATE river_job SET priority = $2, scheduled_at = now() - $3::interval,
+		         metadata = metadata || jsonb_build_object('ready_at_us', (extract(epoch FROM now() - $3::interval) * 1000000)::bigint)
 		       WHERE args @> jsonb_build_object('message_id', $1::text)`, m.ID, prioridade, espera)
 	}
 	// A despejou muita coisa: 4 paradas há muito tempo com prioridade 3.
@@ -439,7 +440,7 @@ func TestEnvelhecimentoDesligadoEAgendadas(t *testing.T) {
 	a := preparar(t, s, "Loja")
 	q := novaFila(t, s, newSlowMail(0), Options{Aging: -1})
 	m := enfileirar(t, q, pedidoAviso(a, "a@a.test", ""))
-	if _, err := s.Pool.Exec(ctx, `UPDATE river_job SET priority = 3, scheduled_at = now() - interval '1 hour'
+	if _, err := s.Pool.Exec(ctx, `UPDATE river_job SET priority = 3, scheduled_at = now() - interval '1 hour', `+umaHoraPronta+`
 	  WHERE args @> jsonb_build_object('message_id', $1::text)`, m.ID); err != nil {
 		t.Fatal(err)
 	}
@@ -465,6 +466,9 @@ func TestEnvelhecimentoDesligadoEAgendadas(t *testing.T) {
 	}
 }
 
+// umaHoraPronta marca o job como pronto há 1 hora (a espera conta da marca, não do scheduled_at).
+const umaHoraPronta = `metadata = metadata || jsonb_build_object('ready_at_us', (extract(epoch FROM now() - interval '1 hour') * 1000000)::bigint)`
+
 func TestIntervaloDoEnvelhecimento(t *testing.T) {
 	for aging, want := range map[time.Duration]time.Duration{
 		5 * time.Minute: time.Minute, 2 * time.Minute: 24 * time.Second, 10 * time.Second: 2 * time.Second, time.Second: time.Second,
@@ -483,7 +487,7 @@ func TestEnvelhecimentoAosPoucos(t *testing.T) {
 	q := novaFila(t, s, newSlowMail(0), Options{Aging: time.Minute, AgingPerClient: 2})
 	for i := range 5 {
 		m := enfileirar(t, q, pedidoAviso(a, fmt.Sprintf("a%d@a.test", i), ""))
-		if _, err := s.Pool.Exec(ctx, `UPDATE river_job SET priority = 3, scheduled_at = now() - interval '1 hour'
+		if _, err := s.Pool.Exec(ctx, `UPDATE river_job SET priority = 3, scheduled_at = now() - interval '1 hour', `+umaHoraPronta+`
 		  WHERE args @> jsonb_build_object('message_id', $1::text)`, m.ID); err != nil {
 			t.Fatal(err)
 		}
@@ -496,7 +500,7 @@ func TestEnvelhecimentoAosPoucos(t *testing.T) {
 
 	// Com outra rodada em andamento (trava segurada por outra conexão), esta não faz nada.
 	m := enfileirar(t, q, pedidoAviso(a, "outra@a.test", ""))
-	if _, err := s.Pool.Exec(ctx, `UPDATE river_job SET priority = 3, scheduled_at = now() - interval '1 hour'
+	if _, err := s.Pool.Exec(ctx, `UPDATE river_job SET priority = 3, scheduled_at = now() - interval '1 hour', `+umaHoraPronta+`
 	  WHERE args @> jsonb_build_object('message_id', $1::text)`, m.ID); err != nil {
 		t.Fatal(err)
 	}

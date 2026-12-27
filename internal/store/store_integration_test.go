@@ -45,6 +45,9 @@ func novoBanco(t *testing.T) *Store {
 	if n, err := s.Migrate(ctx); err != nil || n == 0 {
 		t.Fatalf("migrate: n=%d err=%v", n, err)
 	}
+	if criou, err := s.EnsureAgingIndex(ctx); err != nil || !criou {
+		t.Fatalf("índice do envelhecimento: criou=%v err=%v", criou, err)
+	}
 	return s
 }
 

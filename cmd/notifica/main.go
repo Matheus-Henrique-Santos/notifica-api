@@ -90,6 +90,15 @@ func serve(log *slog.Logger) error {
 			return err
 		}
 		log.Info("migrations aplicadas", "novas", n)
+		// Índice da rodada de envelhecimento em segundo plano: a criação
+		// (CONCURRENTLY) espera transações antigas do banco e não deve segurar a subida.
+		go func() {
+			if criou, err := s.EnsureAgingIndex(ctx); err != nil {
+				log.Warn("índice do envelhecimento não criado; a rodada segue sem ele", "erro", err)
+			} else if criou {
+				log.Info("índice do envelhecimento criado")
+			}
+		}()
 	}
 	if cfg.DevSeed {
 		criou, err := s.EnsureDevClient(ctx, config.DevKey)
@@ -223,6 +232,17 @@ func migrate(log *slog.Logger) error {
 		return err
 	}
 	log.Info("migrations aplicadas", "novas", n)
+	criou, err := s.EnsureAgingIndex(ctx)
+	if err != nil {
+		return err
+	}
+	if ok, err := s.AgingIndexReady(ctx); err != nil {
+		return err
+	} else if !ok {
+		log.Warn("índice do envelhecimento ainda não está pronto (outra réplica criando); a fila tenta de novo sozinha")
+	} else {
+		log.Info("índice do envelhecimento pronto", "criado_agora", criou)
+	}
 	return nil
 }
 

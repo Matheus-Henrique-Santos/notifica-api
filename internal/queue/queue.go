@@ -6,11 +6,14 @@ package queue
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
 	"math/rand/v2"
 	"net/http"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -86,6 +89,16 @@ type Queue struct {
 	aging          time.Duration
 	agingPerClient int
 	log            *slog.Logger
+	// Criação do índice do envelhecimento em segundo plano (uma por vez neste
+	// processo), cancelada no Stop.
+	bg        context.Context
+	bgCancel  context.CancelFunc
+	building  atomic.Bool
+	buildMu   sync.Mutex // protege stopped, buildDone.Add e o espaçamento das tentativas
+	stopped   bool
+	buildDone sync.WaitGroup
+	failures  int       // tentativas seguidas que falharam
+	nextBuild time.Time // antes disso não tenta de novo (espera dobra a cada falha, até 1 h)
 }
 
 // MaxRequeue é quantas vezes a varredura recoloca uma mensagem na fila antes de desistir.
@@ -126,6 +139,7 @@ func New(s *store.Store, mail mailer.Sender, from string, log *slog.Logger, o Op
 	}
 	q := &Queue{store: s, max: o.MaxAttempts, step: o.BacklogStep, minAge: o.SweepMinAge,
 		aging: o.Aging, agingPerClient: o.AgingPerClient, log: log}
+	q.bg, q.bgCancel = context.WithCancel(context.Background())
 	workers := river.NewWorkers()
 	if err := river.AddWorkerSafely(workers, &sendWorker{store: s, mail: mail, from: from, log: log, whatsapp: o.WhatsApp,
 		clientMax: o.ClientMaxRunning, metrics: o.Metrics}); err != nil {
@@ -188,7 +202,15 @@ func New(s *store.Store, mail mailer.Sender, from string, log *slog.Logger, o Op
 func (q *Queue) Start(ctx context.Context) error { return q.client.Start(ctx) }
 
 // Stop espera os envios em andamento terminarem (ou o ctx vencer).
-func (q *Queue) Stop(ctx context.Context) error { return q.client.Stop(ctx) }
+func (q *Queue) Stop(ctx context.Context) error {
+	q.buildMu.Lock()
+	q.stopped = true
+	q.buildMu.Unlock()
+	q.bgCancel()
+	err := q.client.Stop(ctx)
+	q.buildDone.Wait()
+	return err
+}
 
 // Enqueue grava a mensagem e o job juntos. Com dedupe_key repetida devolve a
 // mensagem original (created=false) sem criar job.
@@ -199,13 +221,21 @@ func (q *Queue) Enqueue(ctx context.Context, m messages.Message) (messages.Messa
 // insertJob agenda o envio da mensagem na transação dela. Cliente com muita
 // coisa na fila recebe prioridade menor: as mensagens dos outros passam na frente.
 func (q *Queue) insertJob(ctx context.Context, tx pgx.Tx, m messages.Message) error {
-	n, err := q.store.DueBacklog(ctx, tx, m.ClientID, 10*q.step+1)
+	n, now, err := q.store.DueBacklog(ctx, tx, m.ClientID, 10*q.step+1)
 	if err != nil {
 		return err
 	}
+	ready := now
 	opts := &river.InsertOpts{MaxAttempts: q.max, Priority: priorityFor(n, q.step)}
 	if m.SendAt != nil {
 		opts.ScheduledAt = *m.SendAt
+		if m.SendAt.After(now) {
+			ready = *m.SendAt
+		}
+	}
+	// "Pronta desde": a espera do envelhecimento conta daí (ver store.ReadyAtKey).
+	if opts.Metadata, err = json.Marshal(map[string]int64{store.ReadyAtKey: ready.UnixMicro()}); err != nil {
+		return err
 	}
 	_, err = q.client.InsertTx(ctx, tx, SendArgs{MessageID: m.ID, ClientID: m.ClientID}, opts)
 	return err
@@ -259,6 +289,14 @@ func (q *Queue) Age(ctx context.Context) (int64, error) {
 	if q.aging <= 0 {
 		return 0, nil
 	}
+	// Sem o índice (criação interrompida, réplica que perdeu a trava na subida,
+	// AutoMigrate desligado) a rodada usa a consulta de janela, mais lenta, e
+	// a criação é tentada de novo em segundo plano.
+	if ready, err := q.store.AgingIndexReady(ctx); err != nil {
+		return 0, err
+	} else if !ready {
+		q.buildAgingIndex()
+	}
 	n, err := q.store.PromoteAged(ctx, q.aging, q.agingPerClient)
 	if err != nil {
 		return 0, err
@@ -267,6 +305,45 @@ func (q *Queue) Age(ctx context.Context) (int64, error) {
 		q.log.Info("fila: mensagens que esperavam demais passaram à prioridade normal", "quantidade", n)
 	}
 	return n, nil
+}
+
+// buildAgingIndex cria o índice do envelhecimento em segundo plano, se ainda
+// não há uma criação em andamento neste processo (entre réplicas, a trava do
+// store deixa só uma). Fora do job: o CONCURRENTLY pode passar do prazo dele.
+// Falhou: a próxima tentativa espera 1 min, dobrando até 1 h (cada criação
+// varre a tabela inteira).
+func (q *Queue) buildAgingIndex() {
+	q.buildMu.Lock()
+	defer q.buildMu.Unlock()
+	if q.stopped || time.Now().Before(q.nextBuild) || !q.building.CompareAndSwap(false, true) {
+		return
+	}
+	q.buildDone.Add(1)
+	go func() {
+		defer q.buildDone.Done()
+		defer q.building.Store(false)
+		criou, err := q.store.EnsureAgingIndex(q.bg)
+		if q.bg.Err() != nil {
+			return
+		}
+		q.buildMu.Lock()
+		defer q.buildMu.Unlock()
+		if err != nil {
+			q.failures++
+			q.nextBuild = time.Now().Add(min(time.Minute<<min(q.failures-1, 6), time.Hour))
+			level := slog.LevelWarn
+			if q.failures >= 3 {
+				level = slog.LevelError
+			}
+			q.log.Log(q.bg, level, "fila: índice do envelhecimento não criado; a rodada segue pela consulta lenta",
+				"erro", err, "falhas_seguidas", q.failures, "proxima_tentativa", q.nextBuild)
+			return
+		}
+		q.failures, q.nextBuild = 0, time.Time{}
+		if criou {
+			q.log.Info("fila: índice do envelhecimento criado")
+		}
+	}()
 }
 
 // AgeArgs é o job periódico do envelhecimento de prioridade.
@@ -437,6 +514,12 @@ func (w *sendWorker) Work(ctx context.Context, job *river.Job[SendArgs]) error {
 			// a janela pode ter mudado, e o backoff pode cair dentro dela.
 			now := time.Now()
 			if next := recipients.NextAllowed(now, dest.Location(), dest.Quiet); next.After(now) {
+				// Fora do horário a mensagem não está pronta: a espera do
+				// envelhecimento recomeça no fim da janela, como num agendamento.
+				// (O snooze do teto do cliente, acima, mantém a marca.)
+				if err := river.MetadataSet(ctx, store.ReadyAtKey, next.UnixMicro()); err != nil {
+					return err
+				}
 				return river.JobSnooze(next.Sub(now))
 			}
 		}
