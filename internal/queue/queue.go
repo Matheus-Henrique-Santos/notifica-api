@@ -99,6 +99,10 @@ type Queue struct {
 	buildDone sync.WaitGroup
 	failures  int       // tentativas seguidas que falharam
 	nextBuild time.Time // antes disso não tenta de novo (espera dobra a cada falha, até 1 h)
+	// Desde quando as rodadas não acham o índice (zero = achando); vai no log
+	// de cada nova tentativa de criá-lo.
+	missingSince time.Time
+	metrics      *metrics.Registry
 }
 
 // MaxRequeue é quantas vezes a varredura recoloca uma mensagem na fila antes de desistir.
@@ -138,7 +142,7 @@ func New(s *store.Store, mail mailer.Sender, from string, log *slog.Logger, o Op
 		}
 	}
 	q := &Queue{store: s, max: o.MaxAttempts, step: o.BacklogStep, minAge: o.SweepMinAge,
-		aging: o.Aging, agingPerClient: o.AgingPerClient, log: log}
+		aging: o.Aging, agingPerClient: o.AgingPerClient, log: log, metrics: o.Metrics}
 	q.bg, q.bgCancel = context.WithCancel(context.Background())
 	workers := river.NewWorkers()
 	if err := river.AddWorkerSafely(workers, &sendWorker{store: s, mail: mail, from: from, log: log, whatsapp: o.WhatsApp,
@@ -292,9 +296,16 @@ func (q *Queue) Age(ctx context.Context) (int64, error) {
 	// Sem o índice (criação interrompida, réplica que perdeu a trava na subida,
 	// AutoMigrate desligado) a rodada usa a consulta de janela, mais lenta, e
 	// a criação é tentada de novo em segundo plano.
-	if ready, err := q.store.AgingIndexReady(ctx); err != nil {
+	ready, err := q.store.AgingIndexReady(ctx)
+	if err != nil {
 		return 0, err
-	} else if !ready {
+	}
+	q.metrics.AgingRound(ready)
+	if ready {
+		q.buildMu.Lock()
+		q.missingSince = time.Time{}
+		q.buildMu.Unlock()
+	} else {
 		q.buildAgingIndex()
 	}
 	n, err := q.store.PromoteAged(ctx, q.aging, q.agingPerClient)
@@ -315,9 +326,14 @@ func (q *Queue) Age(ctx context.Context) (int64, error) {
 func (q *Queue) buildAgingIndex() {
 	q.buildMu.Lock()
 	defer q.buildMu.Unlock()
+	if q.missingSince.IsZero() {
+		q.missingSince = time.Now()
+	}
 	if q.stopped || time.Now().Before(q.nextBuild) || !q.building.CompareAndSwap(false, true) {
 		return
 	}
+	q.log.Warn("fila: rodada do envelhecimento sem índice (consulta lenta); recriando o índice",
+		"sem_indice_ha", q.missingFor(), "falhas_seguidas", q.failures)
 	q.buildDone.Add(1)
 	go func() {
 		defer q.buildDone.Done()
@@ -336,7 +352,8 @@ func (q *Queue) buildAgingIndex() {
 				level = slog.LevelError
 			}
 			q.log.Log(q.bg, level, "fila: índice do envelhecimento não criado; a rodada segue pela consulta lenta",
-				"erro", err, "falhas_seguidas", q.failures, "proxima_tentativa", q.nextBuild)
+				"erro", err, "falhas_seguidas", q.failures, "proxima_tentativa", q.nextBuild,
+				"sem_indice_ha", q.missingFor())
 			return
 		}
 		q.failures, q.nextBuild = 0, time.Time{}
@@ -344,6 +361,15 @@ func (q *Queue) buildAgingIndex() {
 			q.log.Info("fila: índice do envelhecimento criado")
 		}
 	}()
+}
+
+// missingFor diz há quanto tempo as rodadas não acham o índice (chamar com
+// buildMu travado).
+func (q *Queue) missingFor() string {
+	if q.missingSince.IsZero() {
+		return "0s"
+	}
+	return time.Since(q.missingSince).Round(time.Second).String()
 }
 
 // AgeArgs é o job periódico do envelhecimento de prioridade.

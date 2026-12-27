@@ -87,3 +87,44 @@ func TestNilRegistryIsNoop(t *testing.T) {
 	r.Send("email", ResultSent)
 	r.ObserveSend("email", time.Second)
 }
+
+func TestAgingRounds(t *testing.T) {
+	r := New(nil, nil)
+	out := scrape(t, r)
+	for _, want := range []string{
+		`notifica_aging_rounds_total{path="index"} 0`,
+		`notifica_aging_rounds_total{path="window"} 0`,
+	} {
+		if !strings.Contains(out, want+"\n") {
+			t.Errorf("faltou %q em:\n%s", want, out)
+		}
+	}
+	// Antes da 1ª rodada (ou com o envelhecimento desligado) não há o gauge.
+	if strings.Contains(out, "notifica_aging_index_ready") {
+		t.Errorf("gauge antes de qualquer rodada:\n%s", out)
+	}
+	r.AgingRound(false)
+	r.AgingRound(false)
+	out = scrape(t, r)
+	for _, want := range []string{
+		`notifica_aging_rounds_total{path="window"} 2`,
+		`notifica_aging_index_ready 0`,
+	} {
+		if !strings.Contains(out, want+"\n") {
+			t.Errorf("faltou %q em:\n%s", want, out)
+		}
+	}
+	r.AgingRound(true)
+	out = scrape(t, r)
+	for _, want := range []string{
+		`notifica_aging_rounds_total{path="index"} 1`,
+		`notifica_aging_rounds_total{path="window"} 2`,
+		`notifica_aging_index_ready 1`,
+	} {
+		if !strings.Contains(out, want+"\n") {
+			t.Errorf("faltou %q em:\n%s", want, out)
+		}
+	}
+	var nilRegistry *Registry
+	nilRegistry.AgingRound(true) // não entra em pânico
+}
